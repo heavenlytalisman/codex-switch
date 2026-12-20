@@ -67,6 +67,7 @@ mod win32 {
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
     pub const ERROR_NOT_FOUND: u32 = 1168;
     pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    pub const PROCESS_TERMINATE: u32 = 0x0001;
     pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     pub const WM_CLOSE: u32 = 0x0010;
     pub const SW_RESTORE: i32 = 9;
@@ -169,6 +170,7 @@ mod win32 {
         fn Process32FirstW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> i32;
         fn Process32NextW(snapshot: isize, entry: *mut PROCESSENTRY32W) -> i32;
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn TerminateProcess(process: isize, exit_code: u32) -> i32;
         fn QueryFullProcessImageNameW(
             process: isize,
             flags: u32,
@@ -458,7 +460,7 @@ mod win32 {
                 .unwrap_or(entry.sz_exe_file.len());
             let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]).to_ascii_lowercase();
             let pid = entry.th32_process_id;
-            if name == "codex.exe" {
+            if name == "codex.exe" || name == "codex-code-mode-host.exe" {
                 pids.push(pid);
             } else if name == "chatgpt.exe" {
                 if let Some(path) = query_process_image_path(pid) {
@@ -527,6 +529,19 @@ mod win32 {
             }
         }
         saved
+    }
+
+    pub fn force_kill_codex_processes(pids: &[u32]) {
+        for &pid in pids {
+            // SAFETY: `OpenProcess` + `TerminateProcess` on matched Codex PIDs only.
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if handle != 0 {
+                    TerminateProcess(handle, 0);
+                    CloseHandle(handle);
+                }
+            }
+        }
     }
 
     pub fn restore_window_rect(hwnd: isize, rect: RECT) {
@@ -1876,12 +1891,9 @@ impl CodexSwitchApp {
                         was_running,
                     );
                 } else {
-                    let secs = close_sent_at.elapsed().as_secs();
-                    if secs >= 3 {
-                        self.set_status(
-                            format!("Waiting for Codex to close ({secs}s)… Close any prompt or Cancel."),
-                            false,
-                        );
+                    if close_sent_at.elapsed() >= Duration::from_secs(1) {
+                        win32::force_kill_codex_processes(&running.pids);
+                        self.set_status("Force closing Codex…", false);
                     }
                     self.pending = Some(PendingAction::Switching {
                         target,
@@ -1902,12 +1914,9 @@ impl CodexSwitchApp {
                 if running.pids.is_empty() {
                     self.finish_prepare_new_account(outgoing_profile, saved_rect);
                 } else {
-                    let secs = close_sent_at.elapsed().as_secs();
-                    if secs >= 3 {
-                        self.set_status(
-                            format!("Waiting for Codex to close ({secs}s)…"),
-                            false,
-                        );
+                    if close_sent_at.elapsed() >= Duration::from_secs(1) {
+                        win32::force_kill_codex_processes(&running.pids);
+                        self.set_status("Force closing Codex…", false);
                     }
                     self.pending = Some(PendingAction::PreparingAdd {
                         outgoing_profile,
