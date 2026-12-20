@@ -1931,6 +1931,200 @@ impl CodexSwitchApp {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Modern Minimalist Theme & Native Font Setup
+// ---------------------------------------------------------------------------
+
+mod theme {
+    use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
+
+    pub const BG_CANVAS: Color32 = Color32::from_rgb(14, 14, 16);
+    pub const BG_SURFACE: Color32 = Color32::from_rgb(22, 22, 26);
+    pub const BG_SURFACE_HOVER: Color32 = Color32::from_rgb(28, 28, 33);
+    pub const BG_ACTIVE: Color32 = Color32::from_rgb(24, 27, 26);
+    pub const BG_INPUT: Color32 = Color32::from_rgb(16, 16, 19);
+    pub const BG_BADGE: Color32 = Color32::from_rgb(32, 32, 38);
+
+    pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(36, 36, 42);
+    pub const BORDER_HOVER: Color32 = Color32::from_rgb(56, 56, 66);
+    pub const BORDER_ACTIVE: Color32 = Color32::from_rgb(34, 72, 58);
+
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 246);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122);
+
+    pub const ACCENT: Color32 = Color32::from_rgb(16, 185, 129);
+    pub const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
+    pub const DANGER_BG: Color32 = Color32::from_rgb(42, 20, 22);
+
+    pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(244, 244, 246);
+    pub const BTN_PRIMARY_FG: Color32 = Color32::from_rgb(14, 14, 16);
+
+    pub fn install_native_font(ctx: &egui::Context) {
+        let candidates = [
+            r"C:\Windows\Fonts\SegUIVar.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ];
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert(
+                    "segoe".to_owned(),
+                    egui::FontData::from_owned(bytes).into(),
+                );
+                if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                    fam.insert(0, "segoe".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+    }
+
+    pub fn apply_visuals(ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG_CANVAS;
+        visuals.window_fill = BG_CANVAS;
+        visuals.extreme_bg_color = BG_INPUT;
+        visuals.faint_bg_color = BG_SURFACE;
+        visuals.override_text_color = Some(TEXT_PRIMARY);
+        visuals.selection.bg_fill = Color32::from_rgb(36, 56, 49);
+        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+
+        let r7 = CornerRadius::same(7);
+        visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_HAIRLINE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+        visuals.widgets.noninteractive.corner_radius = r7;
+
+        visuals.widgets.inactive.bg_fill = BG_SURFACE;
+        visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_HAIRLINE);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+        visuals.widgets.inactive.corner_radius = r7;
+
+        visuals.widgets.hovered.bg_fill = BG_SURFACE_HOVER;
+        visuals.widgets.hovered.weak_bg_fill = BG_SURFACE_HOVER;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+        visuals.widgets.hovered.corner_radius = r7;
+        visuals.widgets.hovered.expansion = 0.0_f32;
+
+        visuals.widgets.active.bg_fill = Color32::from_rgb(36, 36, 42);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(36, 36, 42);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+        visuals.widgets.active.corner_radius = r7;
+        visuals.widgets.active.expansion = 0.0_f32;
+
+        style.visuals = visuals;
+        ctx.set_style(style);
+    }
+
+    pub fn primary_button(label: &str) -> egui::Button<'_> {
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(BTN_PRIMARY_FG),
+        )
+        .fill(BTN_PRIMARY_BG)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(7))
+    }
+
+    pub fn secondary_button(label: &str) -> egui::Button<'_> {
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(TEXT_PRIMARY),
+        )
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+        .corner_radius(CornerRadius::same(7))
+    }
+
+    pub fn ghost_button(label: &str, selected: bool) -> egui::Button<'_> {
+        let (fill, stroke, fg) = if selected {
+            (BG_SURFACE_HOVER, Stroke::new(1.0_f32, BORDER_HOVER), TEXT_PRIMARY)
+        } else {
+            (Color32::TRANSPARENT, Stroke::NONE, TEXT_SECONDARY)
+        };
+        egui::Button::new(egui::RichText::new(label).size(12.5).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(7))
+    }
+
+    pub fn danger_button(label: &str) -> egui::Button<'_> {
+        egui::Button::new(egui::RichText::new(label).size(12.5).color(DANGER))
+            .fill(DANGER_BG)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(76, 32, 36)))
+            .corner_radius(CornerRadius::same(7))
+    }
+
+    pub fn paint_status_dot(ui: &mut egui::Ui, color: Color32) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.2_f32, color);
+    }
+
+    pub fn paint_empty_glyph(ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(12), BG_SURFACE);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0_f32, BORDER_HAIRLINE),
+            egui::StrokeKind::Inside,
+        );
+        let c = rect.center();
+        let top_y = c.y - 5.0;
+        let bot_y = c.y + 5.0;
+        let left_x = c.x - 10.0;
+        let right_x = c.x + 10.0;
+        let s_accent = Stroke::new(1.6_f32, ACCENT);
+        let s_muted = Stroke::new(1.6_f32, TEXT_SECONDARY);
+        // Top arrow ->
+        p.line_segment([egui::pos2(left_x, top_y), egui::pos2(right_x, top_y)], s_accent);
+        p.line_segment(
+            [egui::pos2(right_x - 4.0, top_y - 3.5), egui::pos2(right_x, top_y)],
+            s_accent,
+        );
+        p.line_segment(
+            [egui::pos2(right_x - 4.0, top_y + 3.5), egui::pos2(right_x, top_y)],
+            s_accent,
+        );
+        // Bottom arrow <-
+        p.line_segment([egui::pos2(right_x, bot_y), egui::pos2(left_x, bot_y)], s_muted);
+        p.line_segment(
+            [egui::pos2(left_x + 4.0, bot_y - 3.5), egui::pos2(left_x, bot_y)],
+            s_muted,
+        );
+        p.line_segment(
+            [egui::pos2(left_x + 4.0, bot_y + 3.5), egui::pos2(left_x, bot_y)],
+            s_muted,
+        );
+    }
+
+    pub fn header_frame() -> egui::Frame {
+        egui::Frame::new()
+            .fill(BG_CANVAS)
+            .inner_margin(Margin::symmetric(16, 12))
+    }
+
+    pub fn footer_frame() -> egui::Frame {
+        egui::Frame::new()
+            .fill(BG_CANVAS)
+            .inner_margin(Margin::symmetric(16, 10))
+    }
+}
+
 impl eframe::App for CodexSwitchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
@@ -1957,54 +2151,38 @@ impl eframe::App for CodexSwitchApp {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
 
-        let accent = egui::Color32::from_rgb(16, 185, 129);
-        let muted = egui::Color32::from_rgb(148, 163, 184);
-        let card_bg = egui::Color32::from_rgb(24, 28, 36);
-        let active_stroke = egui::Stroke::new(1.2_f32, accent);
-        let normal_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 52, 66));
-
+        // Top bar
         egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(15, 18, 24))
-                    .inner_margin(egui::Margin::symmetric(14, 10)),
-            )
+            .frame(theme::header_frame())
+            .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("codex-switch")
-                            .strong()
-                            .size(16.0)
-                            .color(egui::Color32::WHITE),
+                            .size(15.0)
+                            .color(theme::TEXT_PRIMARY),
                     );
+                    ui.add_space(4.0);
                     let (dot_color, proc_label) = if self.codex_desktop_running {
-                        (accent, "Codex Desktop")
+                        (theme::ACCENT, "Desktop")
                     } else if self.codex_running {
-                        (accent, "Codex CLI")
+                        (theme::ACCENT, "CLI")
                     } else {
-                        (muted, "Stopped")
+                        (theme::TEXT_MUTED, "Idle")
                     };
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("●").size(10.0).color(dot_color));
-                    ui.label(egui::RichText::new(proc_label).size(12.0).color(muted));
+                    theme::paint_status_dot(ui, dot_color);
+                    ui.label(
+                        egui::RichText::new(proc_label)
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let manage_active = matches!(self.mode, UiMode::Manage);
-                        if ui
-                            .selectable_label(manage_active, if manage_active { "Done" } else { "Manage" })
-                            .clicked()
-                        {
-                            self.renaming = None;
-                            self.confirm_delete = None;
-                            self.mode = if manage_active {
-                                UiMode::Normal
-                            } else {
-                                UiMode::Manage
-                            };
-                        }
-                        if ui
-                            .add_enabled(!is_pending, egui::Button::new("+ Add"))
-                            .clicked()
+                        let in_add = matches!(self.mode, UiMode::AddAccount { .. });
+                        if !in_add
+                            && ui
+                                .add_enabled(!is_pending, theme::primary_button("+ Add"))
+                                .clicked()
                         {
                             self.renaming = None;
                             self.confirm_delete = None;
@@ -2014,38 +2192,71 @@ impl eframe::App for CodexSwitchApp {
                                 awaiting_login: false,
                             };
                         }
+                        if !in_add && !self.profiles.is_empty() {
+                            let manage_active = matches!(self.mode, UiMode::Manage);
+                            if ui
+                                .add(theme::ghost_button(
+                                    if manage_active { "Done" } else { "Manage" },
+                                    manage_active,
+                                ))
+                                .clicked()
+                            {
+                                self.renaming = None;
+                                self.confirm_delete = None;
+                                self.mode = if manage_active {
+                                    UiMode::Normal
+                                } else {
+                                    UiMode::Manage
+                                };
+                            }
+                        }
                     });
                 });
+                ui.add_space(8.0);
+                let rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() - 16.0, rect.top()),
+                        egui::pos2(rect.right() + 16.0, rect.top()),
+                    ],
+                    egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE),
+                );
             });
 
+        // Bottom status bar
         egui::TopBottomPanel::bottom("footer")
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(15, 18, 24))
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
-            )
+            .frame(theme::footer_frame())
+            .show_separator_line(false)
             .show(ctx, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() - 16.0, rect.top() - 10.0),
+                        egui::pos2(rect.right() + 16.0, rect.top() - 10.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE),
+                );
                 ui.horizontal(|ui| {
                     if let Some((msg, is_err)) = &self.status_msg {
                         let color = if *is_err {
-                            egui::Color32::from_rgb(248, 113, 113)
+                            theme::DANGER
                         } else {
-                            muted
+                            theme::TEXT_SECONDARY
                         };
-                        ui.label(egui::RichText::new(msg).size(12.0).color(color));
+                        ui.label(egui::RichText::new(msg).size(11.5).color(color));
                     } else {
-                        let health = if self.live_info.has_credentials {
-                            format!(
-                                "{} profile(s) · live auth ready",
-                                self.profiles.len()
-                            )
+                        let count = self.profiles.len();
+                        let noun = if count == 1 { "account" } else { "accounts" };
+                        let auth_state = if self.live_info.has_credentials {
+                            "auth ready"
                         } else {
-                            format!(
-                                "{} profile(s) · no live auth",
-                                self.profiles.len()
-                            )
+                            "signed out"
                         };
-                        ui.label(egui::RichText::new(health).size(12.0).color(muted));
+                        ui.label(
+                            egui::RichText::new(format!("{count} {noun} · {auth_state}"))
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
                     }
 
                     #[cfg(windows)]
@@ -2054,7 +2265,7 @@ impl eframe::App for CodexSwitchApp {
                         Some(PendingAction::Switching { .. } | PendingAction::PreparingAdd { .. })
                     ) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Cancel").clicked() {
+                            if ui.add(theme::secondary_button("Cancel")).clicked() {
                                 self.pending = None;
                                 self.set_status("Cancelled", false);
                             }
@@ -2063,11 +2274,12 @@ impl eframe::App for CodexSwitchApp {
                 });
             });
 
+        // Main content
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(18, 21, 28))
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .fill(theme::BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
                 if let UiMode::AddAccount {
@@ -2078,21 +2290,32 @@ impl eframe::App for CodexSwitchApp {
                 {
                     let mut stay_in_add = true;
                     egui::Frame::new()
-                        .fill(card_bg)
-                        .stroke(normal_stroke)
-                        .corner_radius(8.0)
-                        .inner_margin(12.0)
+                        .fill(theme::BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(16.0)
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(if awaiting_login {
-                                    "Capture New Account"
-                                } else {
-                                    "Add Account"
-                                })
-                                .strong()
-                                .size(14.0),
-                            );
-                            ui.add_space(6.0);
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(if awaiting_login {
+                                        "Capture new account"
+                                    } else {
+                                        "Add account"
+                                    })
+                                    .size(14.0)
+                                    .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(theme::ghost_button("Back", false)).clicked() {
+                                            stay_in_add = false;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(10.0);
 
                             if !awaiting_login {
                                 if self.live_info.has_credentials {
@@ -2100,90 +2323,108 @@ impl eframe::App for CodexSwitchApp {
                                         .live_info
                                         .email
                                         .as_deref()
-                                        .unwrap_or("current Codex login");
-                                    ui.label(
-                                        egui::RichText::new(format!("Live auth detected: {who}"))
-                                            .size(12.0)
-                                            .color(accent),
-                                    );
-                                    ui.add_space(6.0);
+                                        .unwrap_or("Current Codex login");
+                                    ui.horizontal(|ui| {
+                                        theme::paint_status_dot(ui, theme::ACCENT);
+                                        ui.label(
+                                            egui::RichText::new(format!("Live session: {who}"))
+                                                .size(12.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+                                    ui.add_space(10.0);
                                 }
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !is_pending,
-                                            egui::Button::new("Sign in to another account"),
-                                        )
-                                        .clicked()
-                                    {
-                                        #[cfg(windows)]
-                                        self.begin_prepare_new_account();
-                                        stay_in_add = false;
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        stay_in_add = false;
-                                    }
-                                });
-                                ui.add_space(8.0);
-                                ui.separator();
-                                ui.add_space(6.0);
+                                if ui
+                                    .add_enabled(
+                                        !is_pending,
+                                        theme::secondary_button("Sign in to another account"),
+                                    )
+                                    .clicked()
+                                {
+                                    #[cfg(windows)]
+                                    self.begin_prepare_new_account();
+                                    stay_in_add = false;
+                                }
+                                ui.add_space(12.0);
+                                let rect = ui.available_rect_before_wrap();
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(rect.left(), rect.top()),
+                                        egui::pos2(rect.right(), rect.top()),
+                                    ],
+                                    egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE),
+                                );
+                                ui.add_space(10.0);
                                 ui.label(
-                                    egui::RichText::new("Or save the currently signed-in account:")
+                                    egui::RichText::new("Save current login")
                                         .size(12.0)
-                                        .color(muted),
+                                        .color(theme::TEXT_MUTED),
                                 );
                             } else {
-                                let status_line = if let Some(email) = &self.live_info.email {
-                                    format!("Detected sign-in: {email}")
+                                let (dot, status_line) = if let Some(email) = &self.live_info.email
+                                {
+                                    (theme::ACCENT, format!("Signed in as {email}"))
                                 } else if self.live_info.has_credentials {
-                                    "Detected new Codex credentials.".to_string()
+                                    (theme::ACCENT, "New credentials detected".to_string())
                                 } else {
-                                    "Complete sign-in in Codex, then click Capture & Save."
-                                        .to_string()
+                                    (
+                                        theme::TEXT_MUTED,
+                                        "Finish signing in to Codex, then save below".to_string(),
+                                    )
                                 };
-                                ui.label(
-                                    egui::RichText::new(status_line)
-                                        .size(12.0)
-                                        .color(if self.live_info.has_credentials {
-                                            accent
-                                        } else {
-                                            muted
-                                        }),
-                                );
+                                ui.horizontal(|ui| {
+                                    theme::paint_status_dot(ui, dot);
+                                    ui.label(
+                                        egui::RichText::new(status_line)
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                });
                             }
 
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Profile ID:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut name_input)
-                                        .hint_text("auto from email (e.g. work)")
-                                        .desired_width(180.0),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Label:     ");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut label_input)
-                                        .hint_text("Display name (optional)")
-                                        .desired_width(180.0),
-                                );
-                            });
                             ui.add_space(8.0);
+                            egui::Grid::new("add_account_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Profile ID")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut name_input)
+                                            .hint_text("auto from email")
+                                            .margin(egui::Margin::symmetric(10, 6))
+                                            .desired_width(220.0),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(
+                                        egui::RichText::new("Label")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut label_input)
+                                            .hint_text("Optional display name")
+                                            .margin(egui::Margin::symmetric(10, 6))
+                                            .desired_width(220.0),
+                                    );
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 if ui
                                     .add_enabled(
                                         self.live_info.has_credentials && !is_pending,
-                                        egui::Button::new("Capture & Save"),
+                                        theme::primary_button("Capture & Save"),
                                     )
                                     .clicked()
                                 {
                                     #[cfg(windows)]
                                     self.save_current_login(&name_input, &label_input);
-                                    stay_in_add = false;
-                                }
-                                if awaiting_login && ui.button("Cancel").clicked() {
                                     stay_in_add = false;
                                 }
                             });
@@ -2204,20 +2445,33 @@ impl eframe::App for CodexSwitchApp {
 
                 if self.profiles.is_empty() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(40.0);
+                        ui.add_space(72.0);
+                        theme::paint_empty_glyph(ui);
+                        ui.add_space(16.0);
                         ui.label(
-                            egui::RichText::new("No saved profiles yet")
+                            egui::RichText::new("No saved accounts")
                                 .size(15.0)
-                                .strong(),
+                                .color(theme::TEXT_PRIMARY),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
-                                "Click '+ Add' to save your current Codex login or sign in to a new account.",
+                                "Save your current Codex login or sign in to a new one",
                             )
-                            .size(12.0)
-                            .color(muted),
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
                         );
+                        ui.add_space(16.0);
+                        if ui
+                            .add_enabled(!is_pending, theme::primary_button("Add account"))
+                            .clicked()
+                        {
+                            self.mode = UiMode::AddAccount {
+                                name_input: String::new(),
+                                label_input: String::new(),
+                                awaiting_login: false,
+                            };
+                        }
                     });
                     return;
                 }
@@ -2227,147 +2481,175 @@ impl eframe::App for CodexSwitchApp {
                 let mut save_rename: Option<(String, String)> = None;
                 let mut cancel_rename = false;
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for profile in &self.profiles {
-                        let is_active = self.active_profile.as_deref() == Some(profile.name.as_str());
-                        egui::Frame::new()
-                            .fill(card_bg)
-                            .stroke(if is_active {
-                                active_stroke
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for profile in &self.profiles {
+                            let is_active =
+                                self.active_profile.as_deref() == Some(profile.name.as_str());
+                            let (fill, stroke) = if is_active {
+                                (
+                                    theme::BG_ACTIVE,
+                                    egui::Stroke::new(1.0_f32, theme::BORDER_ACTIVE),
+                                )
                             } else {
-                                normal_stroke
-                            })
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    // Left column: label, email/plan, last-used
-                                    ui.vertical(|ui| {
-                                        let is_renaming = self
-                                            .renaming
-                                            .as_ref()
-                                            .map(|(n, _)| n == &profile.name)
-                                            .unwrap_or(false);
+                                (
+                                    theme::BG_SURFACE,
+                                    egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE),
+                                )
+                            };
 
-                                        if is_renaming {
-                                            if let Some((_, ref mut buf)) = self.renaming {
-                                                let resp = ui.add(
-                                                    egui::TextEdit::singleline(buf)
-                                                        .desired_width(180.0),
-                                                );
-                                                resp.request_focus();
-                                                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                                    save_rename = Some((
-                                                        profile.name.clone(),
-                                                        sanitize_label(buf),
-                                                    ));
-                                                } else if ui
-                                                    .input(|i| i.key_pressed(egui::Key::Escape))
-                                                {
-                                                    cancel_rename = true;
-                                                }
-                                            }
-                                        } else {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(&profile.label)
-                                                        .strong()
-                                                        .size(14.0)
-                                                        .color(egui::Color32::WHITE),
-                                                );
-                                                if let Some(plan) = &profile.info.plan {
-                                                    egui::Frame::new()
-                                                        .fill(egui::Color32::from_rgb(35, 42, 56))
-                                                        .corner_radius(4.0)
-                                                        .inner_margin(egui::Margin::symmetric(5, 1))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(plan)
-                                                                    .size(10.5)
-                                                                    .color(egui::Color32::from_rgb(
-                                                                        180, 198, 224,
-                                                                    )),
-                                                            );
-                                                        });
-                                                }
-                                                if is_active {
-                                                    ui.label(
-                                                        egui::RichText::new("● Active")
-                                                            .size(11.5)
-                                                            .color(accent),
+                            egui::Frame::new()
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            let is_renaming = self
+                                                .renaming
+                                                .as_ref()
+                                                .map(|(n, _)| n == &profile.name)
+                                                .unwrap_or(false);
+
+                                            if is_renaming {
+                                                if let Some((_, ref mut buf)) = self.renaming {
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(buf)
+                                                            .margin(egui::Margin::symmetric(8, 4))
+                                                            .desired_width(180.0),
                                                     );
+                                                    resp.request_focus();
+                                                    if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                    {
+                                                        save_rename = Some((
+                                                            profile.name.clone(),
+                                                            sanitize_label(buf),
+                                                        ));
+                                                    } else if ui
+                                                        .input(|i| i.key_pressed(egui::Key::Escape))
+                                                    {
+                                                        cancel_rename = true;
+                                                    }
                                                 }
-                                            });
-                                        }
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.label(
+                                                        egui::RichText::new(&profile.label)
+                                                            .size(13.5)
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    );
+                                                    if let Some(plan) = &profile.info.plan {
+                                                        egui::Frame::new()
+                                                            .fill(theme::BG_BADGE)
+                                                            .corner_radius(egui::CornerRadius::same(
+                                                                4,
+                                                            ))
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                6, 2,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(plan)
+                                                                        .size(10.5)
+                                                                        .color(
+                                                                            theme::TEXT_SECONDARY,
+                                                                        ),
+                                                                );
+                                                            });
+                                                    }
+                                                    if is_active {
+                                                        theme::paint_status_dot(ui, theme::ACCENT);
+                                                        ui.label(
+                                                            egui::RichText::new("Active")
+                                                                .size(11.5)
+                                                                .color(theme::ACCENT),
+                                                        );
+                                                    }
+                                                });
+                                            }
 
-                                        let email_str = profile
-                                            .info
-                                            .email
-                                            .as_deref()
-                                            .unwrap_or(&profile.name);
-                                        let rel = format_relative_time(now, profile.last_used);
-                                        ui.label(
-                                            egui::RichText::new(format!("{email_str} · {rel}"))
-                                                .size(12.0)
-                                                .color(muted),
-                                        );
-                                    });
+                                            let email_str = profile
+                                                .info
+                                                .email
+                                                .as_deref()
+                                                .unwrap_or(&profile.name);
+                                            let rel = format_relative_time(now, profile.last_used);
+                                            ui.label(
+                                                egui::RichText::new(format!("{email_str} · {rel}"))
+                                                    .size(12.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        });
 
-                                    // Right column: actions
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if manage_mode {
-                                                if self.confirm_delete.as_deref()
-                                                    == Some(profile.name.as_str())
-                                                {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if manage_mode {
+                                                    if self.confirm_delete.as_deref()
+                                                        == Some(profile.name.as_str())
+                                                    {
+                                                        if ui
+                                                            .add(theme::danger_button("Confirm"))
+                                                            .clicked()
+                                                        {
+                                                            delete_target =
+                                                                Some(profile.name.clone());
+                                                        }
+                                                        if ui
+                                                            .add(theme::ghost_button(
+                                                                "Cancel", false,
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            self.confirm_delete = None;
+                                                        }
+                                                    } else {
+                                                        if ui
+                                                            .add(theme::ghost_button(
+                                                                "Delete", false,
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            self.confirm_delete =
+                                                                Some(profile.name.clone());
+                                                            self.renaming = None;
+                                                        }
+                                                        if ui
+                                                            .add(theme::ghost_button(
+                                                                "Rename", false,
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            self.renaming = Some((
+                                                                profile.name.clone(),
+                                                                profile.label.clone(),
+                                                            ));
+                                                            self.confirm_delete = None;
+                                                        }
+                                                    }
+                                                } else if !is_active {
                                                     if ui
-                                                        .button(
-                                                            egui::RichText::new("Confirm")
-                                                                .color(egui::Color32::from_rgb(
-                                                                    248, 113, 113,
-                                                                )),
+                                                        .add_enabled(
+                                                            !is_pending,
+                                                            theme::secondary_button("Switch"),
                                                         )
                                                         .clicked()
                                                     {
-                                                        delete_target = Some(profile.name.clone());
-                                                    }
-                                                    if ui.button("Cancel").clicked() {
-                                                        self.confirm_delete = None;
-                                                    }
-                                                } else {
-                                                    if ui.button("Delete").clicked() {
-                                                        self.confirm_delete =
-                                                            Some(profile.name.clone());
-                                                        self.renaming = None;
-                                                    }
-                                                    if ui.button("Rename").clicked() {
-                                                        self.renaming = Some((
-                                                            profile.name.clone(),
-                                                            profile.label.clone(),
-                                                        ));
-                                                        self.confirm_delete = None;
+                                                        switch_target = Some(profile.name.clone());
                                                     }
                                                 }
-                                            } else if !is_active {
-                                                if ui
-                                                    .add_enabled(
-                                                        !is_pending,
-                                                        egui::Button::new("Switch"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    switch_target = Some(profile.name.clone());
-                                                }
-                                            }
-                                        },
-                                    );
+                                            },
+                                        );
+                                    });
                                 });
-                            });
-                        ui.add_space(6.0);
-                    }
-                });
+                            ui.add_space(4.0);
+                        }
+                    });
 
                 if let Some((name, new_label)) = save_rename {
                     if new_label.is_empty() {
@@ -2414,8 +2696,8 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([430.0, 480.0])
-        .with_min_inner_size([360.0, 320.0])
+        .with_inner_size([420.0, 500.0])
+        .with_min_inner_size([360.0, 340.0])
         .with_resizable(true);
     if let Some(icon) = load_window_icon_from_ico(ICON_ICO) {
         viewport = viewport.with_icon(icon);
@@ -2430,7 +2712,8 @@ fn main() -> eframe::Result<()> {
         APP_TITLE,
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            theme::install_native_font(&cc.egui_ctx);
+            theme::apply_visuals(&cc.egui_ctx);
             Ok(Box::new(CodexSwitchApp::new(paths)))
         }),
     )
