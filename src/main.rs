@@ -15,7 +15,6 @@ const CHUNK_MAGIC: &[u8; 4] = b"CSW1";
 const CHUNK_HEADER_LEN: usize = 8;
 const CHUNK_DATA_LIMIT: usize = 2400; // safely below CRED_MAX_CREDENTIAL_BLOB_SIZE (2560)
 const MAX_CHUNKS: u16 = 64;
-const SESSION_ITEMS: [&str; 3] = ["sessions", "archived_sessions", "session_index.jsonl"];
 const ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 
 // ---------------------------------------------------------------------------
@@ -925,81 +924,6 @@ fn safe_remove_path(path: &Path) -> Result<(), String> {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if is_symlink_or_reparse(src) {
-        return Err(format!("Refusing to copy symlink: {}", src.display()));
-    }
-    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let p = entry.path();
-        if is_symlink_or_reparse(&p) {
-            continue;
-        }
-        let target = dst.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_dir_recursive(&p, &target)?;
-        } else {
-            fs::copy(&p, &target).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-fn move_entry(src: &Path, dst: &Path) -> Result<(), String> {
-    if !src.exists() {
-        return Ok(());
-    }
-    if is_symlink_or_reparse(src) {
-        return Err(format!("Refusing to move symlink: {}", src.display()));
-    }
-    if dst.exists() {
-        safe_remove_path(dst)?;
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    // Cross-volume fallback
-    if src.is_dir() {
-        copy_dir_recursive(src, dst)?;
-        safe_remove_path(src)?;
-    } else {
-        fs::copy(src, dst).map_err(|e| e.to_string())?;
-        fs::remove_file(src).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-fn stash_sessions_to_profile(codex_home: &Path, profile_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(profile_dir).map_err(|e| e.to_string())?;
-    for item in SESSION_ITEMS {
-        let src = codex_home.join(item);
-        if src.exists() {
-            let dst = profile_dir.join(item);
-            move_entry(&src, &dst)?;
-        }
-    }
-    Ok(())
-}
-
-fn restore_sessions_from_profile(profile_dir: &Path, codex_home: &Path) -> Result<(), String> {
-    fs::create_dir_all(codex_home).map_err(|e| e.to_string())?;
-    for item in SESSION_ITEMS {
-        let dst = codex_home.join(item);
-        if dst.exists() {
-            safe_remove_path(&dst)?;
-        }
-        let src = profile_dir.join(item);
-        if src.exists() {
-            move_entry(&src, &dst)?;
-        }
-    }
-    Ok(())
-}
-
 fn load_kv_map(path: &Path) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Ok(content) = fs::read_to_string(path) else {
@@ -1641,29 +1565,7 @@ impl CodexSwitchApp {
             }
         };
 
-        // 1. Stash outgoing profile sessions
-        if let Some(out_name) = &outgoing_profile {
-            if out_name != &target {
-                if let Ok(out_dir) = self.paths.profile_dir(out_name) {
-                    if let Err(e) = stash_sessions_to_profile(&self.paths.codex_home, &out_dir) {
-                        self.set_status(format!("Failed to stash sessions: {e}"), true);
-                        return;
-                    }
-                }
-            }
-        }
-
-        // 2. Restore target profile sessions
-        if outgoing_profile.as_deref() != Some(target.as_str()) {
-            if let Ok(target_dir) = self.paths.profile_dir(&target) {
-                if let Err(e) = restore_sessions_from_profile(&target_dir, &self.paths.codex_home) {
-                    self.set_status(format!("Failed to restore sessions: {e}"), true);
-                    return;
-                }
-            }
-        }
-
-        // 3. Write target auth.json
+        // Write target auth.json (keep local sessions/ and SQLite state intact so local chats stay resumable)
         let auth_path = self.paths.auth_json();
         if is_symlink_or_reparse(&auth_path) {
             self.set_status("Refusing to overwrite auth.json symlink", true);
@@ -1677,26 +1579,14 @@ impl CodexSwitchApp {
             return;
         }
 
-        // 4. Relaunch Codex if it was running (or desktop app is installed)
+        // Relaunch Codex if it was running (or desktop app is installed)
         let launch_target = resolve_codex_launch_target(&self.paths);
         if was_running || launch_target.is_some() {
             if let Some(cmd) = launch_target {
                 if let Err(e) = win32::shell_execute_open(&cmd) {
-                    // Rollback live credential & sessions on launch failure
+                    // Rollback live credential on launch failure
                     if let Some(out_buf) = &latest_outgoing {
                         let _ = fs::write(self.paths.auth_json(), out_buf.as_slice());
-                    }
-                    if let Some(out_name) = &outgoing_profile {
-                        if out_name != &target {
-                            if let (Ok(t_dir), Ok(o_dir)) = (
-                                self.paths.profile_dir(&target),
-                                self.paths.profile_dir(out_name),
-                            ) {
-                                let _ = stash_sessions_to_profile(&self.paths.codex_home, &t_dir);
-                                let _ =
-                                    restore_sessions_from_profile(&o_dir, &self.paths.codex_home);
-                            }
-                        }
                     }
                     self.set_status(format!("Launch failed (rolled back): {e}"), true);
                     return;
@@ -1750,15 +1640,10 @@ impl CodexSwitchApp {
     #[cfg(windows)]
     fn finish_prepare_new_account(
         &mut self,
-        outgoing_profile: Option<String>,
+        _outgoing_profile: Option<String>,
         saved_rect: Option<win32::RECT>,
     ) {
         self.snapshot_live_to_active();
-        if let Some(out_name) = &outgoing_profile {
-            if let Ok(out_dir) = self.paths.profile_dir(out_name) {
-                let _ = stash_sessions_to_profile(&self.paths.codex_home, &out_dir);
-            }
-        }
         let auth_path = self.paths.auth_json();
         if is_symlink_or_reparse(&auth_path) {
             self.set_status("Refusing to delete auth.json symlink", true);
@@ -2926,41 +2811,6 @@ mod tests {
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
-    }
-
-    #[test]
-    fn session_stash_and_restore_isolates_profiles() {
-        let base = env::temp_dir().join(format!(
-            "codex-switch-test-{}",
-            now_unix_secs()
-        ));
-        let codex_home = base.join("codex");
-        let prof_a = base.join("prof_a");
-        let prof_b = base.join("prof_b");
-
-        fs::create_dir_all(codex_home.join("sessions")).unwrap();
-        fs::write(codex_home.join("sessions").join("a.jsonl"), "session-a").unwrap();
-        fs::write(codex_home.join("session_index.jsonl"), "idx-a").unwrap();
-
-        stash_sessions_to_profile(&codex_home, &prof_a).unwrap();
-        assert!(!codex_home.join("sessions").exists());
-        assert_eq!(
-            fs::read_to_string(prof_a.join("sessions").join("a.jsonl")).unwrap(),
-            "session-a"
-        );
-
-        // Restore empty prof_b leaves codex_home clean
-        restore_sessions_from_profile(&prof_b, &codex_home).unwrap();
-        assert!(!codex_home.join("sessions").exists());
-
-        // Restore prof_a brings session-a back
-        restore_sessions_from_profile(&prof_a, &codex_home).unwrap();
-        assert_eq!(
-            fs::read_to_string(codex_home.join("sessions").join("a.jsonl")).unwrap(),
-            "session-a"
-        );
-
-        let _ = safe_remove_path(&base);
     }
 
     #[cfg(windows)]
