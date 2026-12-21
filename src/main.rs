@@ -15,6 +15,7 @@ const CHUNK_MAGIC: &[u8; 4] = b"CSW1";
 const CHUNK_HEADER_LEN: usize = 8;
 const CHUNK_DATA_LIMIT: usize = 2400; // safely below CRED_MAX_CREDENTIAL_BLOB_SIZE (2560)
 const MAX_CHUNKS: u16 = 64;
+const COOLDOWN_SECS: u64 = 5 * 3600;
 const ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 
 // ---------------------------------------------------------------------------
@@ -1003,20 +1004,27 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn format_relative_time(now: u64, then: u64) -> String {
-    if then == 0 {
-        return "never".to_string();
+fn format_cooldown(now: u64, closed_at: u64) -> (String, bool) {
+    if closed_at == 0 {
+        return ("ready".to_string(), true);
     }
-    let diff = now.saturating_sub(then);
-    if diff < 60 {
-        "just now".to_string()
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
+    let elapsed = now.saturating_sub(closed_at);
+    if elapsed >= COOLDOWN_SECS {
+        return ("reset".to_string(), true);
+    }
+    let rem = COOLDOWN_SECS - elapsed;
+    let hours = rem / 3600;
+    let mins = (rem % 3600) / 60;
+    let text = if hours > 0 && mins > 0 {
+        format!("{hours}h {mins}m left")
+    } else if hours > 0 {
+        format!("{hours}h left")
+    } else if mins > 0 {
+        format!("{mins}m left")
     } else {
-        format!("{}d ago", diff / 86_400)
-    }
+        "<1m left".to_string()
+    };
+    (text, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,14 +1428,16 @@ impl CodexSwitchApp {
             if !buf.is_empty() {
                 #[cfg(windows)]
                 {
-                    if cred_save_profile(&active, buf.as_slice()).is_ok() {
-                        let now = now_unix_secs();
-                        self.timestamps.insert(active, now);
-                        let _ = save_timestamps(&self.paths.last_used_file, &self.timestamps);
-                    }
+                    let _ = cred_save_profile(&active, buf.as_slice());
                 }
             }
         }
+    }
+
+    fn record_profile_closed(&mut self, profile: &str) {
+        let now = now_unix_secs();
+        self.timestamps.insert(profile.to_string(), now);
+        let _ = save_timestamps(&self.paths.last_used_file, &self.timestamps);
     }
 
     fn reload_profiles(&mut self) {
@@ -1474,14 +1484,14 @@ impl CodexSwitchApp {
                 last_used,
             });
         }
-        // Sort: active first, then most recently used, then name
+        // Sort: active first, then ready/soonest-to-reset first (smallest closed_at), then name
         let active = self.active_profile.clone();
         list.sort_by(|a, b| {
             let a_act = active.as_deref() == Some(a.name.as_str());
             let b_act = active.as_deref() == Some(b.name.as_str());
             b_act
                 .cmp(&a_act)
-                .then_with(|| b.last_used.cmp(&a.last_used))
+                .then_with(|| a.last_used.cmp(&b.last_used))
                 .then_with(|| a.name.cmp(&b.name))
         });
         self.profiles = list;
@@ -1490,9 +1500,17 @@ impl CodexSwitchApp {
     fn poll_processes(&mut self) {
         #[cfg(windows)]
         {
+            let prev_running = self.codex_running;
             let running = win32::detect_codex_processes();
             self.codex_running = !running.pids.is_empty();
             self.codex_desktop_running = running.has_desktop;
+            // Start 5h cooldown when Codex closes while a profile is active
+            if prev_running && !self.codex_running && self.pending.is_none() {
+                if let Some(active) = self.active_profile.clone() {
+                    self.record_profile_closed(&active);
+                    self.reload_profiles();
+                }
+            }
         }
         self.last_poll = Instant::now();
     }
@@ -1600,11 +1618,15 @@ impl CodexSwitchApp {
             }
         }
 
+        // Start 5h cooldown on the outgoing profile we just closed/left
+        if let Some(out_name) = &outgoing_profile {
+            if out_name != &target {
+                self.record_profile_closed(out_name);
+            }
+        }
+
         self.active_profile = Some(target.clone());
         let _ = save_active_profile(&self.paths.active_file, Some(&target));
-        let now = now_unix_secs();
-        self.timestamps.insert(target.clone(), now);
-        let _ = save_timestamps(&self.paths.last_used_file, &self.timestamps);
         self.reload_profiles();
         let display = self
             .labels
@@ -1640,10 +1662,13 @@ impl CodexSwitchApp {
     #[cfg(windows)]
     fn finish_prepare_new_account(
         &mut self,
-        _outgoing_profile: Option<String>,
+        outgoing_profile: Option<String>,
         saved_rect: Option<win32::RECT>,
     ) {
         self.snapshot_live_to_active();
+        if let Some(out_name) = &outgoing_profile {
+            self.record_profile_closed(out_name);
+        }
         let auth_path = self.paths.auth_json();
         if is_symlink_or_reparse(&auth_path) {
             self.set_status("Refusing to delete auth.json symlink", true);
@@ -1717,9 +1742,6 @@ impl CodexSwitchApp {
             self.labels.insert(name.clone(), label);
             let _ = save_kv_map(&self.paths.labels_file, &self.labels);
         }
-        let now = now_unix_secs();
-        self.timestamps.insert(name.clone(), now);
-        let _ = save_timestamps(&self.paths.last_used_file, &self.timestamps);
         self.active_profile = Some(name.clone());
         let _ = save_active_profile(&self.paths.active_file, Some(&name));
         self.mode = UiMode::Normal;
@@ -2540,15 +2562,39 @@ impl eframe::App for CodexSwitchApp {
                                                     .email
                                                     .as_deref()
                                                     .unwrap_or(&profile.name);
-                                                let rel =
-                                                    format_relative_time(now, profile.last_used);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{email_str} · {rel}"
-                                                    ))
-                                                    .size(12.0)
-                                                    .color(theme::TEXT_MUTED),
-                                                );
+                                                let (timer_text, timer_color) =
+                                                    if is_active && self.codex_running {
+                                                        ("in use".to_string(), theme::TEXT_SECONDARY)
+                                                    } else {
+                                                        let (t, ready) =
+                                                            format_cooldown(now, profile.last_used);
+                                                        (
+                                                            t,
+                                                            if ready {
+                                                                theme::ACCENT
+                                                            } else {
+                                                                theme::TEXT_MUTED
+                                                            },
+                                                        )
+                                                    };
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    ui.label(
+                                                        egui::RichText::new(email_str)
+                                                            .size(12.0)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new("·")
+                                                            .size(12.0)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(timer_text)
+                                                            .size(12.0)
+                                                            .color(timer_color),
+                                                    );
+                                                });
                                             });
                                         },
                                         |ui| {
@@ -2774,12 +2820,25 @@ mod tests {
     }
 
     #[test]
-    fn relative_time_formatting() {
-        assert_eq!(format_relative_time(1000, 0), "never");
-        assert_eq!(format_relative_time(1000, 995), "just now");
-        assert_eq!(format_relative_time(1000, 700), "5m ago");
-        assert_eq!(format_relative_time(10_000, 2_800), "2h ago");
-        assert_eq!(format_relative_time(300_000, 40_000), "3d ago");
+    fn cooldown_formatting() {
+        assert_eq!(format_cooldown(1000, 0), ("ready".to_string(), true));
+        assert_eq!(format_cooldown(1000, 1000), ("5h left".to_string(), false));
+        assert_eq!(
+            format_cooldown(1060, 1000),
+            ("4h 59m left".to_string(), false)
+        );
+        assert_eq!(
+            format_cooldown(1000 + 4 * 3600 + 15 * 60, 1000),
+            ("45m left".to_string(), false)
+        );
+        assert_eq!(
+            format_cooldown(1000 + 5 * 3600 - 30, 1000),
+            ("<1m left".to_string(), false)
+        );
+        assert_eq!(
+            format_cooldown(1000 + 5 * 3600, 1000),
+            ("reset".to_string(), true)
+        );
     }
 
     #[test]
