@@ -614,6 +614,26 @@ mod win32 {
             cy: i32,
             flags: u32,
         ) -> isize;
+        fn SystemParametersInfoW(
+            action: u32,
+            param: u32,
+            pv_param: *mut core::ffi::c_void,
+            win_ini: u32,
+        ) -> i32;
+    }
+
+    pub fn animations_enabled() -> bool {
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut enabled: i32 = 1;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32) as *mut core::ffi::c_void,
+                0,
+            )
+        };
+        ok == 0 || enabled != 0
     }
 
     #[link(name = "shell32")]
@@ -3189,11 +3209,17 @@ impl CodexSwitchApp {
     }
 
     #[cfg(windows)]
-    fn save_auth_buf(&mut self, buf: ZeroizingBuf, raw_name: &str, raw_label: &str, raw_note: &str, make_active: bool) {
+    fn save_auth_buf(
+        &mut self,
+        buf: ZeroizingBuf,
+        raw_name: &str,
+        raw_label: &str,
+        raw_note: &str,
+        make_active: bool,
+    ) -> Result<(), String> {
         let info = parse_auth_snapshot(buf.as_slice());
         if !info.has_credentials {
-            self.set_status("Auth snapshot has no valid tokens", true);
-            return;
+            return Err("Auth snapshot has no valid tokens".to_string());
         }
         let name = if raw_name.trim().is_empty() {
             resolve_auto_profile_name(&info, &self.profiles)
@@ -3201,12 +3227,10 @@ impl CodexSwitchApp {
             raw_name.trim().to_string()
         };
         if let Err(e) = validate_profile_name(&name) {
-            self.set_status(e, true);
-            return;
+            return Err(e.to_string());
         }
         if let Err(e) = cred_save_profile(&name, buf.as_slice()) {
-            self.set_status(format!("Failed to save credential: {e}"), true);
-            return;
+            return Err(format!("Failed to save credential: {e}"));
         }
         let label = sanitize_label(raw_label);
         if !label.is_empty() {
@@ -3237,31 +3261,31 @@ impl CodexSwitchApp {
                 self.footer_banner = Some(FooterBanner::Success(format!(
                     "Saved {saved_label}. {act_label} is still active."
                 )));
-                return;
+                return Ok(());
             }
         }
         self.footer_banner = Some(FooterBanner::Success(format!("Saved {saved_label}")));
+        Ok(())
     }
 
     #[cfg(windows)]
-    fn save_current_login(&mut self, raw_name: &str, raw_label: &str, raw_note: &str) {
+    fn save_current_login(
+        &mut self,
+        raw_name: &str,
+        raw_label: &str,
+        raw_note: &str,
+    ) -> Result<(), String> {
         let buf = match self.read_live_auth() {
             Ok(Some(b)) if !b.is_empty() => b,
-            Ok(_) => {
-                self.set_status("No live Codex auth.json found", true);
-                return;
-            }
-            Err(e) => {
-                self.set_status(e, true);
-                return;
-            }
+            Ok(_) => return Err("No live Codex auth.json found".to_string()),
+            Err(e) => return Err(e),
         };
-        self.save_auth_buf(buf, raw_name, raw_label, raw_note, true);
+        self.save_auth_buf(buf, raw_name, raw_label, raw_note, true)
     }
 
     #[cfg(windows)]
     fn begin_switch(&mut self, target: String) {
-        if self.pending.is_some() {
+        if matches!(self.pending, Some(PendingAction::Switching { .. })) {
             return;
         }
         if validate_profile_name(&target).is_err() {
@@ -3446,7 +3470,21 @@ impl CodexSwitchApp {
                     match result {
                         Ok(buf) => {
                             let make_active = self.active_profile.is_none();
-                            self.save_auth_buf(buf, &name_in, &label_in, &note_in, make_active);
+                            if let Err(err) =
+                                self.save_auth_buf(buf, &name_in, &label_in, &note_in, make_active)
+                            {
+                                if let UiMode::AddAccount {
+                                    ref mut browser_login_active,
+                                    ref mut login_error,
+                                    ..
+                                } = self.mode
+                                {
+                                    *browser_login_active = false;
+                                    *login_error = Some(err);
+                                } else {
+                                    self.footer_banner = Some(FooterBanner::Error(err));
+                                }
+                            }
                         }
                         Err(e) => {
                             let friendly = if e.contains("timed out") {
@@ -3641,6 +3679,32 @@ mod v2 {
 
         style.visuals = visuals;
         ctx.set_style(style);
+    }
+
+    pub fn fade_duration() -> f32 {
+        #[cfg(windows)]
+        {
+            if super::win32::animations_enabled() {
+                0.12
+            } else {
+                0.0
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            0.12
+        }
+    }
+
+    pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Color32::from_rgba_unmultiplied(
+            mix(a.r(), b.r()),
+            mix(a.g(), b.g()),
+            mix(a.b(), b.b()),
+            mix(a.a(), b.a()),
+        )
     }
 
     pub fn quota_color(pct: u8) -> Color32 {
@@ -4508,9 +4572,21 @@ impl CodexSwitchApp {
 
         let mut profiles = match screen {
             "02-add-1" | "03-sign-in-1" => Vec::new(),
-            "04-manage-3" | "05-notes-delete-3" => vec![personal.clone(), studio.clone(), research.clone()],
+            "04-manage-2"
+            | "04-manage-3"
+            | "05-notes-delete-1"
+            | "05-notes-delete-2"
+            | "05-notes-delete-3" => vec![personal.clone(), studio.clone(), research.clone()],
             _ => vec![studio.clone(), personal.clone(), research.clone()],
         };
+        if matches!(screen, "05-notes-delete-1" | "05-notes-delete-2") {
+            if let Some(p) = profiles.iter_mut().find(|p| p.name == "personal") {
+                p.label = "Home".to_string();
+                if screen == "05-notes-delete-2" {
+                    p.note = "Weekend projects".to_string();
+                }
+            }
+        }
         let mut labels = BTreeMap::new();
         let mut notes = BTreeMap::new();
         let mut order = Vec::new();
@@ -4522,19 +4598,31 @@ impl CodexSwitchApp {
             order.push(p.name.clone());
         }
 
+        let mut settings = AppSettings::default();
+        let mut active_profile = if matches!(screen, "02-add-1" | "03-sign-in-1") {
+            None
+        } else {
+            Some("studio".to_string())
+        };
         let mut mode = UiMode::Normal;
         let mut renaming = None;
+        let mut editing_note = None;
         let mut confirm_delete = None;
         let mut footer_banner = None;
         let mut preview_switching_target = None;
         let mut preview_focus_switch = None;
         let mut codex_desktop_running = true;
         let mut codex_running = true;
+        let mut refreshing = false;
         let mut live_info = studio.info.clone();
 
         match screen {
             "01-switch-2" => {
                 preview_switching_target = Some("personal".to_string());
+            }
+            "01-switch-3" => {
+                active_profile = Some("personal".to_string());
+                footer_banner = Some(FooterBanner::Success("Switched to Personal".to_string()));
             }
             "02-add-1" => {
                 live_info = studio.info.clone();
@@ -4572,12 +4660,31 @@ impl CodexSwitchApp {
                     ),
                 };
             }
+            "03-sign-in-3" => {
+                footer_banner = Some(FooterBanner::Success(
+                    "Saved Research. Studio is still active.".to_string(),
+                ));
+            }
             "04-manage-1" => {
                 mode = UiMode::Manage;
+            }
+            "04-manage-2" => {
+                mode = UiMode::Manage;
+                footer_banner = Some(FooterBanner::Success(
+                    "Moved Personal above Studio".to_string(),
+                ));
             }
             "04-manage-3" => {
                 mode = UiMode::Manage;
                 renaming = Some(("personal".to_string(), "Home".to_string()));
+            }
+            "05-notes-delete-1" => {
+                mode = UiMode::Manage;
+                editing_note = Some(("personal".to_string(), "Weekend projects".to_string()));
+            }
+            "05-notes-delete-2" => {
+                mode = UiMode::Manage;
+                footer_banner = Some(FooterBanner::Success("Note updated".to_string()));
             }
             "05-notes-delete-3" => {
                 mode = UiMode::Manage;
@@ -4586,6 +4693,22 @@ impl CodexSwitchApp {
             "06-settings-1" => {
                 mode = UiMode::Settings;
             }
+            "06-settings-2" => {
+                mode = UiMode::Settings;
+                settings.auto_reset = true;
+                settings.low_alert_pct = 10;
+            }
+            "06-settings-3" => {
+                mode = UiMode::Settings;
+                settings.auto_poll = false;
+                settings.auto_reset = false;
+                settings.tray_enabled = false;
+                settings.low_alert_pct = 20;
+            }
+            "08-recovery-1" => {
+                usage_map.remove("research");
+                refreshing = true;
+            }
             "08-recovery-3" => {
                 profiles.truncate(2);
                 preview_focus_switch = Some("personal".to_string());
@@ -4593,6 +4716,21 @@ impl CodexSwitchApp {
                     title: "Codex couldn\u{2019}t reopen".to_string(),
                     detail: "Open Codex and check the login before retrying.".to_string(),
                 });
+            }
+            "09-credits-1" => {
+                if let Some(u) = usage_map.get_mut("studio") {
+                    u.five_hour_remaining_pct = Some(100);
+                    u.five_hour_resets_at = Some(now + 5 * 3600 + 20);
+                    u.reset_credits_available = Some(1);
+                }
+                footer_banner = Some(FooterBanner::Success(
+                    "Used a reset credit for Studio".to_string(),
+                ));
+            }
+            "09-credits-2" => {
+                footer_banner = Some(FooterBanner::Error(
+                    "Studio couldn\u{2019}t use a reset credit".to_string(),
+                ));
             }
             "09-credits-3" => {
                 codex_desktop_running = false;
@@ -4603,19 +4741,15 @@ impl CodexSwitchApp {
 
         Self {
             paths,
-            settings: AppSettings::default(),
+            settings,
             profiles,
-            active_profile: if matches!(screen, "02-add-1" | "03-sign-in-1") {
-                None
-            } else {
-                Some("studio".to_string())
-            },
+            active_profile,
             labels,
             notes,
             order,
             usage_map,
             sub_map,
-            refreshing: false,
+            refreshing,
             last_usage_poll: Instant::now(),
             live_info,
             codex_running,
@@ -4623,7 +4757,7 @@ impl CodexSwitchApp {
             last_poll: Instant::now(),
             mode,
             renaming,
-            editing_note: None,
+            editing_note,
             confirm_delete,
             footer_banner,
             preview_mode: true,
@@ -4712,6 +4846,11 @@ impl eframe::App for CodexSwitchApp {
         }
 
         #[cfg(windows)]
+        let has_pending = self.pending.is_some();
+        #[cfg(not(windows))]
+        let has_pending = false;
+
+        #[cfg(windows)]
         let switching_target: Option<String> = match &self.pending {
             Some(PendingAction::Switching { target, .. }) => Some(target.clone()),
             _ => self.preview_switching_target.clone(),
@@ -4722,7 +4861,7 @@ impl eframe::App for CodexSwitchApp {
         let is_switching = switching_target.is_some();
 
         if !self.preview_mode {
-            if is_switching || self.refreshing || self.login_cancel.is_some() {
+            if has_pending || is_switching || self.refreshing || self.login_cancel.is_some() {
                 #[cfg(windows)]
                 self.tick_pending();
                 ctx.request_repaint_after(Duration::from_millis(200));
@@ -5520,117 +5659,169 @@ impl eframe::App for CodexSwitchApp {
                         egui::Frame::new()
                             .fill(v2::SHEET)
                             .corner_radius(CornerRadius::same(15))
-                            .inner_margin(egui::Margin::symmetric(20, 18))
+                            .inner_margin(egui::Margin::symmetric(20, if compact { 12 } else { 18 }))
                             .show(ui, |ui| {
                                 ui.set_min_size(ui.available_size());
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let field_w = ui.available_width();
 
-                                let draw_field = |ui: &mut egui::Ui, lbl: &str, val: &mut String, enabled: bool| {
-                                    ui.label(v2::rt_semi(lbl, 14.0, v2::BODY));
-                                    ui.add_space(6.0);
-                                    ui.add_enabled(
-                                        enabled,
-                                        egui::TextEdit::singleline(val)
-                                            .font(v2::font_regular(14.0))
-                                            .margin(egui::Margin::symmetric(12, 9))
-                                            .desired_width(field_w),
-                                    );
-                                    ui.add_space(14.0);
+                                // Reserve space for action buttons at the bottom so they stay visible at 380x360
+                                let actions_h = if compact {
+                                    48.0
+                                } else if browser_login_active || self.live_info.has_credentials {
+                                    88.0
+                                } else {
+                                    40.0
                                 };
+                                let scroll_h = (ui.available_height() - actions_h - if compact { 8.0 } else { 16.0 }).max(80.0);
 
-                                draw_field(ui, "Profile ID (optional)", &mut name_input, !browser_login_active);
-                                draw_field(ui, "Display name (optional)", &mut label_input, !browser_login_active);
-                                draw_field(ui, "Note (optional)", &mut note_input, !browser_login_active);
+                                egui::ScrollArea::vertical()
+                                    .max_height(scroll_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        let inner_w = ui.available_width();
 
-                                ui.add_space(12.0);
-                                if let Some(err) = &login_error {
-                                    ui.label(v2::rt_reg(err, 14.0, v2::LOW));
-                                } else if browser_login_active {
-                                    ui.label(v2::rt_reg(
-                                        "Complete sign-in in your browser. Codex stays open and the new login saves automatically.",
-                                        14.0,
-                                        v2::BODY,
-                                    ));
-                                } else {
-                                    ui.label(v2::rt_reg(
-                                        "Browser sign-in keeps Codex open. Reusing a profile ID replaces its saved login.",
-                                        14.0,
-                                        v2::BODY,
-                                    ));
-                                }
+                                        let draw_field = |ui: &mut egui::Ui, lbl: &str, val: &mut String, enabled: bool| {
+                                            ui.label(v2::rt_semi(lbl, 14.0, v2::BODY));
+                                            ui.add_space(if compact { 4.0 } else { 6.0 });
+                                            ui.add_enabled(
+                                                enabled,
+                                                egui::TextEdit::singleline(val)
+                                                    .font(v2::font_regular(14.0))
+                                                    .margin(egui::Margin::symmetric(12, if compact { 6 } else { 9 }))
+                                                    .desired_width(inner_w),
+                                            );
+                                            ui.add_space(if compact { 8.0 } else { 14.0 });
+                                        };
 
-                                ui.add_space(22.0);
-                                let (b1_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 40.0), egui::Sense::hover());
-                                if browser_login_active {
-                                    v2::button_at(
-                                        ui,
-                                        b1_rect,
-                                        "add_waiting",
-                                        "Waiting for browser\u{2026}",
-                                        Some((v2::Icon::Browser, 16.0)),
-                                        v2::BtnStyle::Secondary,
-                                        false,
-                                        10,
-                                        false,
-                                    );
-                                    ui.add_space(10.0);
-                                    let (b2_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 38.0), egui::Sense::hover());
-                                    if v2::button_at(
-                                        ui,
-                                        b2_rect,
-                                        "add_cancel_browser",
-                                        "Cancel sign-in",
-                                        None,
-                                        v2::BtnStyle::Secondary,
-                                        true,
-                                        10,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        cancel_browser = true;
-                                    }
-                                } else {
-                                    let primary_lbl = if login_error.is_some() {
-                                        "Try browser again"
+                                        draw_field(ui, "Profile ID (optional)", &mut name_input, !browser_login_active);
+                                        draw_field(ui, "Display name (optional)", &mut label_input, !browser_login_active);
+                                        draw_field(ui, "Note (optional)", &mut note_input, !browser_login_active);
+
+                                        ui.add_space(if compact { 4.0 } else { 12.0 });
+                                        if let Some(err) = &login_error {
+                                            ui.label(v2::rt_reg(err, 14.0, v2::LOW));
+                                        } else if browser_login_active {
+                                            ui.label(v2::rt_reg(
+                                                "Complete sign-in in your browser. Codex stays open and the new login saves automatically.",
+                                                14.0,
+                                                v2::BODY,
+                                            ));
+                                        } else {
+                                            ui.label(v2::rt_reg(
+                                                "Browser sign-in keeps Codex open. Reusing a profile ID replaces its saved login.",
+                                                14.0,
+                                                v2::BODY,
+                                            ));
+                                        }
+                                    });
+
+                                ui.add_space(if compact { 8.0 } else { 16.0 });
+                                if compact {
+                                    // Side-by-side actions at 380x360 so both stay visible without scrolling
+                                    let (row_r, _) = ui.allocate_exact_size(Vec2::new(field_w, 38.0), egui::Sense::hover());
+                                    if browser_login_active {
+                                        let half = (field_w - 8.0) / 2.0;
+                                        let r1 = Rect::from_min_size(row_r.min, Vec2::new(half, 38.0));
+                                        let r2 = Rect::from_min_size(Pos2::new(row_r.min.x + half + 8.0, row_r.min.y), Vec2::new(half, 38.0));
+                                        v2::button_at(ui, r1, "add_waiting", "Waiting\u{2026}", Some((v2::Icon::Browser, 16.0)), v2::BtnStyle::Secondary, false, 10, false);
+                                        if v2::button_at(ui, r2, "add_cancel_browser", "Cancel sign-in", None, v2::BtnStyle::Secondary, true, 10, false).clicked() {
+                                            cancel_browser = true;
+                                        }
+                                    } else if self.live_info.has_credentials {
+                                        let half = (field_w - 8.0) / 2.0;
+                                        let r1 = Rect::from_min_size(row_r.min, Vec2::new(half, 38.0));
+                                        let r2 = Rect::from_min_size(Pos2::new(row_r.min.x + half + 8.0, row_r.min.y), Vec2::new(half, 38.0));
+                                        let primary_lbl = if login_error.is_some() { "Try again" } else { "Browser sign-in" };
+                                        if v2::button_at(ui, r1, "add_browser", primary_lbl, Some((v2::Icon::Browser, 15.0)), v2::BtnStyle::Primary, !is_switching, 10, false).clicked() {
+                                            browser_login_active = true;
+                                            login_error = None;
+                                            start_browser = true;
+                                        }
+                                        if v2::button_at(ui, r2, "add_save_live", "Save current", None, v2::BtnStyle::Secondary, !is_switching, 10, false).clicked() {
+                                            save_live = true;
+                                        }
                                     } else {
-                                        "Sign in with browser"
-                                    };
-                                    if v2::button_at(
-                                        ui,
-                                        b1_rect,
-                                        "add_browser",
-                                        primary_lbl,
-                                        Some((v2::Icon::Browser, 16.0)),
-                                        v2::BtnStyle::Primary,
-                                        !is_switching,
-                                        10,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        browser_login_active = true;
-                                        login_error = None;
-                                        start_browser = true;
+                                        let primary_lbl = if login_error.is_some() { "Try browser again" } else { "Sign in with browser" };
+                                        if v2::button_at(ui, row_r, "add_browser", primary_lbl, Some((v2::Icon::Browser, 16.0)), v2::BtnStyle::Primary, !is_switching, 10, false).clicked() {
+                                            browser_login_active = true;
+                                            login_error = None;
+                                            start_browser = true;
+                                        }
                                     }
-                                    if self.live_info.has_credentials {
+                                } else {
+                                    let (b1_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 40.0), egui::Sense::hover());
+                                    if browser_login_active {
+                                        v2::button_at(
+                                            ui,
+                                            b1_rect,
+                                            "add_waiting",
+                                            "Waiting for browser\u{2026}",
+                                            Some((v2::Icon::Browser, 16.0)),
+                                            v2::BtnStyle::Secondary,
+                                            false,
+                                            10,
+                                            false,
+                                        );
                                         ui.add_space(10.0);
                                         let (b2_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 38.0), egui::Sense::hover());
                                         if v2::button_at(
                                             ui,
                                             b2_rect,
-                                            "add_save_live",
-                                            "Save current login",
+                                            "add_cancel_browser",
+                                            "Cancel sign-in",
                                             None,
                                             v2::BtnStyle::Secondary,
+                                            true,
+                                            10,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            cancel_browser = true;
+                                        }
+                                    } else {
+                                        let primary_lbl = if login_error.is_some() {
+                                            "Try browser again"
+                                        } else {
+                                            "Sign in with browser"
+                                        };
+                                        if v2::button_at(
+                                            ui,
+                                            b1_rect,
+                                            "add_browser",
+                                            primary_lbl,
+                                            Some((v2::Icon::Browser, 16.0)),
+                                            v2::BtnStyle::Primary,
                                             !is_switching,
                                             10,
                                             false,
                                         )
                                         .clicked()
                                         {
-                                            save_live = true;
+                                            browser_login_active = true;
+                                            login_error = None;
+                                            start_browser = true;
+                                        }
+                                        if self.live_info.has_credentials {
+                                            ui.add_space(10.0);
+                                            let (b2_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 38.0), egui::Sense::hover());
+                                            if v2::button_at(
+                                                ui,
+                                                b2_rect,
+                                                "add_save_live",
+                                                "Save current login",
+                                                None,
+                                                v2::BtnStyle::Secondary,
+                                                !is_switching,
+                                                10,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                save_live = true;
+                                            }
                                         }
                                     }
                                 }
@@ -5648,8 +5839,13 @@ impl eframe::App for CodexSwitchApp {
                         }
                         if save_live && !self.preview_mode {
                             #[cfg(windows)]
-                            self.save_current_login(&name_input, &label_input, &note_input);
-                            stay_in_add = false;
+                            match self.save_current_login(&name_input, &label_input, &note_input) {
+                                Ok(()) => stay_in_add = false,
+                                Err(err) => {
+                                    login_error = Some(err);
+                                    browser_login_active = false;
+                                }
+                            }
                         }
                         if stay_in_add {
                             self.mode = UiMode::AddAccount {
@@ -5666,131 +5862,148 @@ impl eframe::App for CodexSwitchApp {
 
                 // 3. Empty States (02-add-1 with live login, 03-sign-in-1 without live login)
                 if !has_profiles {
-                    let avail = ui.available_size();
-                    let (sheet, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(sheet, CornerRadius::same(15), v2::SHEET);
-                    let cx = sheet.center().x;
+                    egui::Frame::new()
+                        .fill(v2::SHEET)
+                        .corner_radius(CornerRadius::same(15))
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let min_h = if self.live_info.has_credentials { 280.0 } else { 250.0 };
+                                    let avail = ui.available_size();
+                                    let (sheet, _) = ui.allocate_exact_size(
+                                        Vec2::new(avail.x, avail.y.max(min_h)),
+                                        egui::Sense::hover(),
+                                    );
+                                    let p = ui.painter();
+                                    let cx = sheet.center().x;
 
-                    if self.live_info.has_credentials {
-                        let y0 = sheet.min.y + 106.5;
-                        let avatar_id = self
-                            .live_info
-                            .email
-                            .as_deref()
-                            .and_then(|e| e.split('@').next())
-                            .unwrap_or("studio");
-                        let av_rect = Rect::from_min_size(Pos2::new(cx - 16.0, y0), Vec2::splat(32.0));
-                        v2::paint_avatar(p, av_rect, avatar_id, v2::ACCENT);
+                                    if self.live_info.has_credentials {
+                                        let y0 = if compact { sheet.min.y + 20.0 } else { sheet.min.y + 106.5 };
+                                        let avatar_id = self
+                                            .live_info
+                                            .email
+                                            .as_deref()
+                                            .and_then(|e| e.split('@').next())
+                                            .unwrap_or("studio");
+                                        let av_rect = Rect::from_min_size(Pos2::new(cx - 16.0, y0), Vec2::splat(32.0));
+                                        v2::paint_avatar(p, av_rect, avatar_id, v2::ACCENT);
 
-                        p.text(
-                            Pos2::new(cx, y0 + 46.0),
-                            egui::Align2::CENTER_TOP,
-                            "Save this login?",
-                            v2::font_semibold(23.0),
-                            v2::INK,
-                        );
-                        let sub = match (&self.live_info.email, &self.live_info.plan) {
-                            (Some(e), Some(pl)) => format!("{e}   \u{00B7}   {pl}"),
-                            (Some(e), None) => e.clone(),
-                            (None, Some(pl)) => pl.clone(),
-                            (None, None) => "Detected Codex session".to_string(),
-                        };
-                        p.text(
-                            Pos2::new(cx, y0 + 90.0),
-                            egui::Align2::CENTER_TOP,
-                            sub,
-                            v2::font_regular(15.0),
-                            v2::BODY,
-                        );
+                                        p.text(
+                                            Pos2::new(cx, y0 + 46.0),
+                                            egui::Align2::CENTER_TOP,
+                                            "Save this login?",
+                                            v2::font_semibold(23.0),
+                                            v2::INK,
+                                        );
+                                        let sub = match (&self.live_info.email, &self.live_info.plan) {
+                                            (Some(e), Some(pl)) => format!("{e}   \u{00B7}   {pl}"),
+                                            (Some(e), None) => e.clone(),
+                                            (None, Some(pl)) => pl.clone(),
+                                            (None, None) => "Detected Codex session".to_string(),
+                                        };
+                                        p.text(
+                                            Pos2::new(cx, y0 + 90.0),
+                                            egui::Align2::CENTER_TOP,
+                                            sub,
+                                            v2::font_regular(15.0),
+                                            v2::BODY,
+                                        );
 
-                        let b1 = Rect::from_min_size(Pos2::new(cx - 140.0, y0 + 141.0), Vec2::new(280.0, 40.0));
-                        if v2::button_at(
-                            ui,
-                            b1,
-                            "empty_save_current",
-                            "Save current account",
-                            None,
-                            v2::BtnStyle::Primary,
-                            !is_switching,
-                            10,
-                            false,
-                        )
-                        .clicked()
-                            && !self.preview_mode
-                        {
-                            #[cfg(windows)]
-                            self.save_current_login("", "", "");
-                        }
-                        let b2 = Rect::from_min_size(Pos2::new(cx - 140.0, y0 + 191.0), Vec2::new(280.0, 40.0));
-                        if v2::button_at(
-                            ui,
-                            b2,
-                            "empty_browser",
-                            "Sign in with browser",
-                            Some((v2::Icon::Browser, 16.0)),
-                            v2::BtnStyle::Secondary,
-                            !is_switching,
-                            10,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.mode = UiMode::AddAccount {
-                                name_input: String::new(),
-                                label_input: String::new(),
-                                note_input: String::new(),
-                                browser_login_active: true,
-                                login_error: None,
-                            };
-                            if !self.preview_mode {
-                                #[cfg(windows)]
-                                self.start_isolated_browser_login();
-                            }
-                        }
-                    } else {
-                        let y0 = sheet.min.y + 115.0;
-                        let m_rect = Rect::from_min_size(Pos2::new(cx - 22.0, y0), Vec2::splat(44.0));
-                        v2::paint_icon(p, m_rect, v2::Icon::Monogram, v2::ACCENT);
+                                        let btn_w = (sheet.width() - 40.0).min(280.0);
+                                        let b1 = Rect::from_min_size(Pos2::new(cx - btn_w / 2.0, y0 + 141.0), Vec2::new(btn_w, 40.0));
+                                        if v2::button_at(
+                                            ui,
+                                            b1,
+                                            "empty_save_current",
+                                            "Save current account",
+                                            None,
+                                            v2::BtnStyle::Primary,
+                                            !is_switching,
+                                            10,
+                                            false,
+                                        )
+                                        .clicked()
+                                            && !self.preview_mode
+                                        {
+                                            #[cfg(windows)]
+                                            if let Err(err) = self.save_current_login("", "", "") {
+                                                self.footer_banner = Some(FooterBanner::Error(err));
+                                            }
+                                        }
+                                        let b2 = Rect::from_min_size(Pos2::new(cx - btn_w / 2.0, y0 + 191.0), Vec2::new(btn_w, 40.0));
+                                        if v2::button_at(
+                                            ui,
+                                            b2,
+                                            "empty_browser",
+                                            "Sign in with browser",
+                                            Some((v2::Icon::Browser, 16.0)),
+                                            v2::BtnStyle::Secondary,
+                                            !is_switching,
+                                            10,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.mode = UiMode::AddAccount {
+                                                name_input: String::new(),
+                                                label_input: String::new(),
+                                                note_input: String::new(),
+                                                browser_login_active: true,
+                                                login_error: None,
+                                            };
+                                            if !self.preview_mode {
+                                                #[cfg(windows)]
+                                                self.start_isolated_browser_login();
+                                            }
+                                        }
+                                    } else {
+                                        let y0 = if compact { sheet.min.y + 20.0 } else { sheet.min.y + 115.0 };
+                                        let m_rect = Rect::from_min_size(Pos2::new(cx - 22.0, y0), Vec2::splat(44.0));
+                                        v2::paint_icon(p, m_rect, v2::Icon::Monogram, v2::ACCENT);
 
-                        p.text(
-                            Pos2::new(cx, y0 + 58.0),
-                            egui::Align2::CENTER_TOP,
-                            "Add your first account",
-                            v2::font_semibold(23.0),
-                            v2::INK,
-                        );
-                        let desc = p.layout(
-                            "Sign in through your browser to save a Codex account on this PC.".to_string(),
-                            v2::font_regular(15.0),
-                            v2::BODY,
-                            300.0,
-                        );
-                        p.galley(Pos2::new(cx - desc.size().x / 2.0, y0 + 102.0), desc, v2::BODY);
+                                        p.text(
+                                            Pos2::new(cx, y0 + 58.0),
+                                            egui::Align2::CENTER_TOP,
+                                            "Add your first account",
+                                            v2::font_semibold(23.0),
+                                            v2::INK,
+                                        );
+                                        let desc = p.layout(
+                                            "Sign in through your browser to save a Codex account on this PC.".to_string(),
+                                            v2::font_regular(15.0),
+                                            v2::BODY,
+                                            (sheet.width() - 40.0).min(300.0),
+                                        );
+                                        p.galley(Pos2::new(cx - desc.size().x / 2.0, y0 + 102.0), desc, v2::BODY);
 
-                        let b1 = Rect::from_min_size(Pos2::new(cx - 140.0, y0 + 174.0), Vec2::new(280.0, 40.0));
-                        if v2::button_at(
-                            ui,
-                            b1,
-                            "empty_add_first",
-                            "Add account",
-                            Some((v2::Icon::Plus, 16.0)),
-                            v2::BtnStyle::Primary,
-                            !is_switching,
-                            10,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.mode = UiMode::AddAccount {
-                                name_input: String::new(),
-                                label_input: String::new(),
-                                note_input: String::new(),
-                                browser_login_active: false,
-                                login_error: None,
-                            };
-                        }
-                    }
+                                        let btn_w = (sheet.width() - 40.0).min(280.0);
+                                        let b1 = Rect::from_min_size(Pos2::new(cx - btn_w / 2.0, y0 + 174.0), Vec2::new(btn_w, 40.0));
+                                        if v2::button_at(
+                                            ui,
+                                            b1,
+                                            "empty_add_first",
+                                            "Add account",
+                                            Some((v2::Icon::Plus, 16.0)),
+                                            v2::BtnStyle::Primary,
+                                            !is_switching,
+                                            10,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.mode = UiMode::AddAccount {
+                                                name_input: String::new(),
+                                                label_input: String::new(),
+                                                note_input: String::new(),
+                                                browser_login_active: false,
+                                                login_error: None,
+                                            };
+                                        }
+                                    }
+                                });
+                        });
                     return;
                 }
 
@@ -5863,13 +6076,19 @@ impl eframe::App for CodexSwitchApp {
                                     let x_right = row_rect.max.x - 16.0;
                                     let y_top = row_rect.min.y;
 
-                                    // Identity block
+                                    // Identity block (120ms fade on active portrait color, instant with reduced motion)
+                                    let active_t = ctx.animate_value_with_time(
+                                        egui::Id::new(("active_fade", &profile.name)),
+                                        if is_active { 1.0 } else { 0.0 },
+                                        if self.preview_mode { 0.0 } else { v2::fade_duration() },
+                                    );
+                                    let avatar_color = v2::lerp_color(v2::BODY, v2::ACCENT, active_t);
                                     let av_y = y_top + if in_manage { 16.0 } else { 18.0 };
                                     v2::paint_avatar(
                                         ui.painter(),
                                         Rect::from_min_size(Pos2::new(x_left, av_y), Vec2::splat(32.0)),
                                         &profile.name,
-                                        if is_active { v2::ACCENT } else { v2::BODY },
+                                        avatar_color,
                                     );
 
                                     let text_x = x_left + 44.0;
@@ -6351,11 +6570,12 @@ impl eframe::App for CodexSwitchApp {
     }
 }
 
-fn parse_preview_args() -> (Option<String>, Option<(f32, f32)>, Option<PathBuf>) {
+fn parse_preview_args() -> (Option<String>, Option<(f32, f32)>, Option<PathBuf>, Option<f32>) {
     let mut args = env::args().skip(1);
     let mut preview = None;
     let mut size = None;
     let mut capture = None;
+    let mut scale = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--preview" => preview = args.next(),
@@ -6369,14 +6589,23 @@ fn parse_preview_args() -> (Option<String>, Option<(f32, f32)>, Option<PathBuf>)
                 }
             }
             "--capture" => capture = args.next().map(PathBuf::from),
+            "--scale" => {
+                if let Some(s) = args.next() {
+                    if let Ok(sc) = s.parse::<f32>() {
+                        if (0.5..=4.0).contains(&sc) {
+                            scale = Some(sc);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
-    (preview, size, capture)
+    (preview, size, capture, scale)
 }
 
 fn main() -> eframe::Result<()> {
-    let (preview_screen, custom_size, capture_path) = parse_preview_args();
+    let (preview_screen, custom_size, capture_path, custom_scale) = parse_preview_args();
 
     #[cfg(windows)]
     let _instance_guard = if preview_screen.is_none() {
@@ -6404,8 +6633,16 @@ fn main() -> eframe::Result<()> {
         }
     });
 
+    // When testing explicit DPI scale (e.g. --scale 1.25 or 2.0), size the native viewport
+    // proportionally so logical client dimensions stay exact at win_w x win_h.
+    let (vp_w, vp_h) = if let Some(sc) = custom_scale {
+        (win_w * sc, win_h * sc)
+    } else {
+        (win_w, win_h)
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([win_w, win_h])
+        .with_inner_size([vp_w, vp_h])
         .with_min_inner_size([380.0, 360.0])
         .with_resizable(true);
     if let Some(icon) = load_window_icon_from_ico(ICON_ICO) {
@@ -6421,6 +6658,9 @@ fn main() -> eframe::Result<()> {
         APP_TITLE,
         options,
         Box::new(move |cc| {
+            if let Some(sc) = custom_scale {
+                cc.egui_ctx.set_pixels_per_point(sc);
+            }
             v2::install_fonts(&cc.egui_ctx);
             v2::apply_visuals(&cc.egui_ctx);
             if let Some(screen) = preview_screen {
@@ -6652,6 +6892,100 @@ mod tests {
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn v2_color_lerp_and_preview_screens_are_distinct() {
+        assert_eq!(v2::lerp_color(v2::BODY, v2::ACCENT, 0.0), v2::BODY);
+        assert_eq!(v2::lerp_color(v2::BODY, v2::ACCENT, 1.0), v2::ACCENT);
+
+        let paths = AppPaths::from_roots(
+            env::temp_dir().join("csw-test-local"),
+            env::temp_dir().join("csw-test-codex"),
+        );
+
+        let s_done = CodexSwitchApp::new_preview(paths.clone(), "01-switch-3", None);
+        assert_eq!(s_done.active_profile.as_deref(), Some("personal"));
+        assert!(matches!(s_done.footer_banner, Some(FooterBanner::Success(_))));
+
+        let s_signin3 = CodexSwitchApp::new_preview(paths.clone(), "03-sign-in-3", None);
+        assert!(matches!(s_signin3.footer_banner, Some(FooterBanner::Success(_))));
+
+        let s_m2 = CodexSwitchApp::new_preview(paths.clone(), "04-manage-2", None);
+        assert!(matches!(s_m2.mode, UiMode::Manage));
+        assert_eq!(s_m2.profiles[0].name, "personal");
+
+        let s_n1 = CodexSwitchApp::new_preview(paths.clone(), "05-notes-delete-1", None);
+        assert!(s_n1.editing_note.is_some());
+
+        let s_n2 = CodexSwitchApp::new_preview(paths.clone(), "05-notes-delete-2", None);
+        assert_eq!(s_n2.profiles[0].note, "Weekend projects");
+
+        let s_set2 = CodexSwitchApp::new_preview(paths.clone(), "06-settings-2", None);
+        assert!(s_set2.settings.auto_reset);
+        assert_eq!(s_set2.settings.low_alert_pct, 10);
+
+        let s_set3 = CodexSwitchApp::new_preview(paths.clone(), "06-settings-3", None);
+        assert!(!s_set3.settings.auto_poll);
+        assert!(!s_set3.settings.tray_enabled);
+
+        let s_rec1 = CodexSwitchApp::new_preview(paths.clone(), "08-recovery-1", None);
+        assert!(s_rec1.refreshing);
+        assert!(!s_rec1.usage_map.contains_key("research"));
+
+        let s_cr1 = CodexSwitchApp::new_preview(paths.clone(), "09-credits-1", None);
+        assert_eq!(
+            s_cr1.usage_map.get("studio").and_then(|u| u.five_hour_remaining_pct),
+            Some(100)
+        );
+
+        let s_cr2 = CodexSwitchApp::new_preview(paths, "09-credits-2", None);
+        assert!(matches!(s_cr2.footer_banner, Some(FooterBanner::Error(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_save_preserves_add_form_and_clears_waiting_state() {
+        let paths = AppPaths::from_roots(
+            env::temp_dir().join("csw-test-local"),
+            env::temp_dir().join("csw-test-codex"),
+        );
+        let mut app = CodexSwitchApp::new_preview(paths, "02-add-3", None);
+        let bad_auth = ZeroizingBuf::new(br#"{"auth_mode":"chatgpt"}"#.to_vec());
+        // Invalid profile ID ("../bad") must return Err and never clear the AddAccount form
+        let res = app.save_auth_buf(bad_auth, "../bad", "Research", "Model experiments", false);
+        assert!(res.is_err());
+        assert!(matches!(app.mode, UiMode::AddAccount { .. }));
+
+        // Simulate BrowserLoginFinished with invalid profile ID through drain_worker_events
+        if let UiMode::AddAccount { ref mut name_input, .. } = app.mode {
+            *name_input = "../bad".to_string();
+        }
+        let valid_auth = ZeroizingBuf::new(
+            br#"{"auth_mode":"api_key","OPENAI_API_KEY":"sk-test-dummy"}"#.to_vec(),
+        );
+        app.worker_tx
+            .send(WorkerEvent::BrowserLoginFinished {
+                result: Ok(valid_auth),
+            })
+            .unwrap();
+        app.drain_worker_events();
+        match &app.mode {
+            UiMode::AddAccount {
+                name_input,
+                label_input,
+                note_input,
+                browser_login_active,
+                login_error,
+            } => {
+                assert_eq!(name_input, "../bad");
+                assert_eq!(label_input, "Research");
+                assert_eq!(note_input, "Model experiments");
+                assert!(!browser_login_active);
+                assert!(login_error.is_some());
+            }
+            _ => panic!("expected AddAccount mode to be preserved on save error"),
+        }
     }
 
     #[cfg(windows)]
