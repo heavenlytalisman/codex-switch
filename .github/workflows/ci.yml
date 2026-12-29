@@ -35,10 +35,11 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked -- --nocapture
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Audit dependencies
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
       - name: Build release binary
         run: cargo build --release --locked
