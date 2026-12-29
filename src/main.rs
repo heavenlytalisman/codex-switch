@@ -1618,6 +1618,52 @@ fn slugify_profile_name(input: &str) -> String {
     }
 }
 
+fn resolve_auto_profile_name(info: &AuthInfo, existing: &[ProfileEntry]) -> String {
+    // Re-logging into the exact same workspace updates the existing profile instead of duplicating.
+    if let Some(acc_id) = info.account_id.as_deref() {
+        if let Some(found) = existing
+            .iter()
+            .find(|p| p.info.account_id.as_deref() == Some(acc_id))
+        {
+            return found.name.clone();
+        }
+    }
+
+    let base = if let Some(email) = &info.email {
+        slugify_profile_name(email.split('@').next().unwrap_or(email))
+    } else {
+        format!("account-{}", existing.len() + 1)
+    };
+
+    let taken = |cand: &str| existing.iter().any(|p| p.name.eq_ignore_ascii_case(cand));
+    if !taken(&base) {
+        return base;
+    }
+
+    // Same email, different workspace/account_id: disambiguate with plan name first, then numeric suffix.
+    if let Some(plan) = &info.plan {
+        let plan_slug = slugify_profile_name(plan);
+        let with_plan = slugify_profile_name(&format!("{base}-{plan_slug}"));
+        if !taken(&with_plan) {
+            return with_plan;
+        }
+        for n in 2..=99 {
+            let cand = slugify_profile_name(&format!("{with_plan}-{n}"));
+            if !taken(&cand) {
+                return cand;
+            }
+        }
+    }
+
+    for n in 2..=99 {
+        let cand = slugify_profile_name(&format!("{base}-{n}"));
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    format!("account-{}", now_unix_secs())
+}
+
 #[derive(Clone, Debug)]
 struct AppSettings {
     auto_poll: bool,
@@ -3107,11 +3153,7 @@ impl CodexSwitchApp {
             return;
         }
         let name = if raw_name.trim().is_empty() {
-            if let Some(email) = &info.email {
-                slugify_profile_name(email.split('@').next().unwrap_or(email))
-            } else {
-                format!("account-{}", self.profiles.len() + 1)
-            }
+            resolve_auto_profile_name(&info, &self.profiles)
         } else {
             raw_name.trim().to_string()
         };
@@ -4772,6 +4814,60 @@ mod tests {
         assert_eq!(
             format_reset_countdown(1000, 1000 + 3 * 86_400 + 4 * 3600),
             "3d 4h"
+        );
+    }
+
+    #[test]
+    fn auto_naming_separates_same_email_workspaces() {
+        let make_entry = |name: &str, email: &str, plan: &str, acc: &str| ProfileEntry {
+            name: name.to_string(),
+            label: name.to_string(),
+            note: String::new(),
+            info: AuthInfo {
+                email: Some(email.to_string()),
+                plan: Some(plan.to_string()),
+                auth_mode: Some("chatgpt".to_string()),
+                account_id: Some(acc.to_string()),
+                has_credentials: true,
+            },
+        };
+        let mut existing = Vec::new();
+        let plus_info = AuthInfo {
+            email: Some("user@example.com".to_string()),
+            plan: Some("Plus".to_string()),
+            auth_mode: Some("chatgpt".to_string()),
+            account_id: Some("acc-personal".to_string()),
+            has_credentials: true,
+        };
+        // First login uses email prefix
+        assert_eq!(resolve_auto_profile_name(&plus_info, &existing), "user");
+        existing.push(make_entry("user", "user@example.com", "Plus", "acc-personal"));
+
+        // Re-login to same account_id updates existing profile
+        assert_eq!(resolve_auto_profile_name(&plus_info, &existing), "user");
+
+        // Second workspace (Team) on same email gets plan suffix
+        let team_info = AuthInfo {
+            email: Some("user@example.com".to_string()),
+            plan: Some("Team".to_string()),
+            auth_mode: Some("chatgpt".to_string()),
+            account_id: Some("acc-team-1".to_string()),
+            has_credentials: true,
+        };
+        assert_eq!(
+            resolve_auto_profile_name(&team_info, &existing),
+            "user-team"
+        );
+        existing.push(make_entry("user-team", "user@example.com", "Team", "acc-team-1"));
+
+        // Third workspace (another Team) on same email gets numeric suffix
+        let team2_info = AuthInfo {
+            account_id: Some("acc-team-2".to_string()),
+            ..team_info
+        };
+        assert_eq!(
+            resolve_auto_profile_name(&team2_info, &existing),
+            "user-team-2"
         );
     }
 
