@@ -4,8 +4,10 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["README.md", "assets/readme/**"]
   pull_request:
     branches: [main]
+    paths-ignore: ["README.md", "assets/readme/**"]
 
 permissions:
   contents: read
