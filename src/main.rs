@@ -330,7 +330,6 @@ mod win32 {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::OnceLock;
 
     pub const CRED_TYPE_GENERIC: u32 = 1;
     pub const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
@@ -5768,9 +5767,9 @@ impl eframe::App for CodexSwitchApp {
 
                             ui.add_space(16.0);
 
-                            // Card 2: Tray and notifications (height 415 with Close-to-tray + Start-minimized)
+                            // Card 2: Tray and notifications (height 435 with wrapped 2-line descriptions)
                             let tray_on = self.settings.tray_enabled;
-                            let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 415.0), egui::Sense::hover());
+                            let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 435.0), egui::Sense::hover());
                             let p = ui.painter();
                             p.rect_filled(c2, CornerRadius::same(15), v2::SHEET);
 
@@ -5851,14 +5850,14 @@ impl eframe::App for CodexSwitchApp {
                                 v2::font_semibold(15.0),
                                 sub_title_col,
                             );
-                            p.text(
-                                Pos2::new(c2.min.x + 16.0, c2.min.y + 231.0),
-                                egui::Align2::LEFT_TOP,
-                                "Launch quietly into the system tray without opening the window.",
+                            let desc_min = p.layout(
+                                "Launch quietly into the system tray without opening the window.".to_string(),
                                 v2::font_regular(13.0),
                                 sub_body_col,
+                                (w - 92.0).max(160.0),
                             );
-                            let t_min = Rect::from_min_size(Pos2::new(c2.max.x - 60.0, c2.min.y + 216.0), Vec2::new(44.0, 26.0));
+                            p.galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 231.0), desc_min, sub_body_col);
+                            let t_min = Rect::from_min_size(Pos2::new(c2.max.x - 60.0, c2.min.y + 224.0), Vec2::new(44.0, 26.0));
                             if v2::toggle_switch_enabled(ui, t_min, "set_start_min", &mut self.settings.start_minimized, tray_on) {
                                 changed = true;
                             }
@@ -5866,21 +5865,21 @@ impl eframe::App for CodexSwitchApp {
                             // Divider
                             let p = ui.painter();
                             p.rect_filled(
-                                Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 268.0), Vec2::new(w - 32.0, 1.0)),
+                                Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 286.0), Vec2::new(w - 32.0, 1.0)),
                                 CornerRadius::ZERO,
                                 v2::LINE,
                             );
 
                             // Low-quota alert segmented control
                             p.text(
-                                Pos2::new(c2.min.x + 16.0, c2.min.y + 285.0),
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 303.0),
                                 egui::Align2::LEFT_TOP,
                                 "Low-quota alert",
                                 v2::font_semibold(15.0),
-                                v2::INK,
+                                sub_title_col,
                             );
                             let seg_outer = Rect::from_min_size(
-                                Pos2::new(c2.min.x + 16.0, c2.min.y + 316.0),
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 334.0),
                                 Vec2::new(w - 32.0, 36.0),
                             );
                             p.rect_filled(seg_outer, CornerRadius::same(10), v2::FIELD);
@@ -5934,10 +5933,10 @@ impl eframe::App for CodexSwitchApp {
                             let desc4 = ui.painter().layout(
                                 alert_help.to_string(),
                                 v2::font_regular(13.0),
-                                v2::BODY,
+                                sub_body_col,
                                 w - 32.0,
                             );
-                            ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 363.0), desc4, v2::BODY);
+                            ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 381.0), desc4, sub_body_col);
 
                             ui.add_space(16.0);
 
