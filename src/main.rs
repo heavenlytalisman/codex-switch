@@ -348,6 +348,7 @@ mod win32 {
     pub const WM_LBUTTONUP: usize = 0x0202;
     pub const WM_LBUTTONDBLCLK: usize = 0x0203;
     pub const WM_RBUTTONUP: usize = 0x0205;
+    pub const SW_SHOW: i32 = 5;
     pub const SW_RESTORE: i32 = 9;
     pub const SW_SHOWNORMAL: i32 = 1;
     pub const SWP_NOZORDER: u32 = 0x0004;
@@ -747,6 +748,7 @@ mod win32 {
         unsafe {
             let hwnd = FindWindowW(ptr::null(), wide_title.as_ptr());
             if hwnd != 0 {
+                ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             }
@@ -780,6 +782,7 @@ mod win32 {
             unsafe {
                 let hwnd = FindWindowW(ptr::null(), wide_title.as_ptr());
                 if hwnd != 0 {
+                    ShowWindow(hwnd, SW_SHOW);
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
                 }
@@ -1215,7 +1218,28 @@ mod win32 {
         QuitApp,
     }
 
-    static TRAY_TX: OnceLock<mpsc::Sender<TrayEvent>> = OnceLock::new();
+    static TRAY_TX: std::sync::Mutex<Option<mpsc::Sender<TrayEvent>>> =
+        std::sync::Mutex::new(None);
+    static TRAY_CTX: std::sync::Mutex<Option<egui::Context>> = std::sync::Mutex::new(None);
+
+    pub fn set_tray_egui_ctx(ctx: egui::Context) {
+        if let Ok(mut guard) = TRAY_CTX.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    fn emit_tray_event(ev: TrayEvent) {
+        if let Ok(guard) = TRAY_TX.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(ev);
+            }
+        }
+        if let Ok(guard) = TRAY_CTX.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
 
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: isize,
@@ -1228,9 +1252,7 @@ mod win32 {
                 let event = (lparam as usize) & 0xFFFF;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                     focus_main_window();
-                    if let Some(tx) = TRAY_TX.get() {
-                        let _ = tx.send(TrayEvent::OpenWindow);
-                    }
+                    emit_tray_event(TrayEvent::OpenWindow);
                 } else if event == WM_RBUTTONUP {
                     let menu = CreatePopupMenu();
                     if menu != 0 {
@@ -1260,20 +1282,18 @@ mod win32 {
             }
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
-                if let Some(tx) = TRAY_TX.get() {
-                    match id {
-                        MENU_OPEN => {
-                            focus_main_window();
-                            let _ = tx.send(TrayEvent::OpenWindow);
-                        }
-                        MENU_REFRESH => {
-                            let _ = tx.send(TrayEvent::RefreshNow);
-                        }
-                        MENU_QUIT => {
-                            let _ = tx.send(TrayEvent::QuitApp);
-                        }
-                        _ => {}
+                match id {
+                    MENU_OPEN => {
+                        focus_main_window();
+                        emit_tray_event(TrayEvent::OpenWindow);
                     }
+                    MENU_REFRESH => {
+                        emit_tray_event(TrayEvent::RefreshNow);
+                    }
+                    MENU_QUIT => {
+                        emit_tray_event(TrayEvent::QuitApp);
+                    }
+                    _ => {}
                 }
                 0
             }
@@ -1292,7 +1312,9 @@ mod win32 {
 
     impl TrayController {
         pub fn start(tx: mpsc::Sender<TrayEvent>) -> Option<Self> {
-            let _ = TRAY_TX.set(tx);
+            if let Ok(mut guard) = TRAY_TX.lock() {
+                *guard = Some(tx);
+            }
             let (ready_tx, ready_rx) = mpsc::channel::<Option<(isize, isize)>>();
             thread::spawn(move || unsafe {
                 let hinst = GetModuleHandleW(ptr::null());
@@ -1690,6 +1712,8 @@ struct AppSettings {
     auto_reset: bool,
     low_alert_pct: u8, // 0 = off, else 10 / 20 / 30
     tray_enabled: bool,
+    close_to_tray: bool,
+    start_minimized: bool,
     ui_scale_pct: u8, // 80 / 85 / 90 / 100
 }
 
@@ -1700,6 +1724,8 @@ impl Default for AppSettings {
             auto_reset: false,
             low_alert_pct: 20,
             tray_enabled: true,
+            close_to_tray: true,
+            start_minimized: false,
             ui_scale_pct: 100,
         }
     }
@@ -1724,6 +1750,8 @@ impl AppSettings {
                         }
                     }
                     "tray_enabled" => s.tray_enabled = v.trim() == "1",
+                    "close_to_tray" => s.close_to_tray = v.trim() == "1",
+                    "start_minimized" => s.start_minimized = v.trim() == "1",
                     "ui_scale_pct" => {
                         if let Ok(n) = v.trim().parse::<u8>() {
                             if (75..=125).contains(&n) {
@@ -1743,11 +1771,13 @@ impl AppSettings {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\nui_scale_pct={}\n",
+            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\nclose_to_tray={}\nstart_minimized={}\nui_scale_pct={}\n",
             if self.auto_poll { 1 } else { 0 },
             if self.auto_reset { 1 } else { 0 },
             self.low_alert_pct,
             if self.tray_enabled { 1 } else { 0 },
+            if self.close_to_tray { 1 } else { 0 },
+            if self.start_minimized { 1 } else { 0 },
             self.ui_scale_pct,
         );
         let _ = fs::write(path, body);
@@ -2823,6 +2853,7 @@ struct CodexSwitchApp {
     footer_banner: Option<FooterBanner>,
     pending_focus_id: Option<egui::Id>,
     tooltip_dismissed: Option<egui::Id>,
+    quitting: bool,
     preview_mode: bool,
     preview_switching_target: Option<String>,
     preview_focus_switch: Option<String>,
@@ -2882,6 +2913,7 @@ impl CodexSwitchApp {
             footer_banner: None,
             pending_focus_id: None,
             tooltip_dismissed: None,
+            quitting: false,
             preview_mode: false,
             preview_switching_target: None,
             preview_focus_switch: None,
@@ -4261,25 +4293,46 @@ mod v2 {
         id_salt: impl std::hash::Hash,
         on: &mut bool,
     ) -> bool {
+        toggle_switch_enabled(ui, rect, id_salt, on, true)
+    }
+
+    pub fn toggle_switch_enabled(
+        ui: &mut egui::Ui,
+        rect: Rect,
+        id_salt: impl std::hash::Hash,
+        on: &mut bool,
+        enabled: bool,
+    ) -> bool {
         let id = ui.make_persistent_id(id_salt);
-        let resp = ui.interact(rect, id, egui::Sense::click());
-        if resp.hovered() {
+        let resp = ui.interact(
+            rect,
+            id,
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        if enabled && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let mut changed = false;
-        if resp.clicked() {
+        if enabled && resp.clicked() {
             *on = !*on;
             changed = true;
         }
         let painter = ui.painter();
-        let (bg, knob_col, kx) = if *on {
+        let (bg, knob_col, kx) = if !enabled {
+            let x = if *on { rect.max.x - 13.0 } else { rect.min.x + 13.0 };
+            (DISABLED, META, x)
+        } else if *on {
             (ACCENT, ACCENT_INK, rect.max.x - 13.0)
         } else {
             (FIELD_EDGE, KNOB, rect.min.x + 13.0)
         };
         painter.rect_filled(rect, CornerRadius::same(13), bg);
         painter.circle_filled(Pos2::new(kx, rect.center().y), 10.0, knob_col);
-        if resp.has_focus() {
+        if enabled && resp.has_focus() {
             paint_focus_ring(painter, rect, 13);
         }
         changed
@@ -4901,6 +4954,7 @@ impl CodexSwitchApp {
             footer_banner,
             pending_focus_id: None,
             tooltip_dismissed: None,
+            quitting: false,
             preview_mode: true,
             preview_switching_target,
             preview_focus_switch,
@@ -5009,16 +5063,28 @@ impl eframe::App for CodexSwitchApp {
                 for ev in tray_events {
                     match ev {
                         win32::TrayEvent::OpenWindow => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         }
                         win32::TrayEvent::RefreshNow => {
                             self.trigger_usage_refresh();
                         }
                         win32::TrayEvent::QuitApp => {
+                            self.quitting = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
                 }
+            }
+            // Intercept window X button to minimize to system tray when enabled
+            if ctx.input(|i| i.viewport().close_requested())
+                && !self.quitting
+                && self.settings.tray_enabled
+                && self.settings.close_to_tray
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
 
@@ -5702,8 +5768,9 @@ impl eframe::App for CodexSwitchApp {
 
                             ui.add_space(16.0);
 
-                            // Card 2: Tray and notifications (height 245)
-                            let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 245.0), egui::Sense::hover());
+                            // Card 2: Tray and notifications (height 415 with Close-to-tray + Start-minimized)
+                            let tray_on = self.settings.tray_enabled;
+                            let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 415.0), egui::Sense::hover());
                             let p = ui.painter();
                             p.rect_filled(c2, CornerRadius::same(15), v2::SHEET);
 
@@ -5746,21 +5813,78 @@ impl eframe::App for CodexSwitchApp {
                                 v2::LINE,
                             );
 
-                            // Low-quota alert segmented control
+                            // Close button minimizes to tray
+                            let sub_title_col = if tray_on { v2::INK } else { v2::META };
+                            let sub_body_col = if tray_on { v2::BODY } else { v2::META };
                             p.text(
                                 Pos2::new(c2.min.x + 16.0, c2.min.y + 115.0),
+                                egui::Align2::LEFT_TOP,
+                                "Close button minimizes to tray",
+                                v2::font_semibold(15.0),
+                                sub_title_col,
+                            );
+                            let desc_close = p.layout(
+                                "Keep codex-switch running in the tray when you close the window.".to_string(),
+                                v2::font_regular(13.0),
+                                sub_body_col,
+                                (w - 92.0).max(160.0),
+                            );
+                            p.galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 139.0), desc_close, sub_body_col);
+                            let t_close = Rect::from_min_size(Pos2::new(c2.max.x - 60.0, c2.min.y + 128.0), Vec2::new(44.0, 26.0));
+                            if v2::toggle_switch_enabled(ui, t_close, "set_close_tray", &mut self.settings.close_to_tray, tray_on) {
+                                changed = true;
+                            }
+
+                            // Divider
+                            let p = ui.painter();
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 190.0), Vec2::new(w - 32.0, 1.0)),
+                                CornerRadius::ZERO,
+                                v2::LINE,
+                            );
+
+                            // Start minimized to tray
+                            p.text(
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 207.0),
+                                egui::Align2::LEFT_TOP,
+                                "Start minimized to tray",
+                                v2::font_semibold(15.0),
+                                sub_title_col,
+                            );
+                            p.text(
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 231.0),
+                                egui::Align2::LEFT_TOP,
+                                "Launch quietly into the system tray without opening the window.",
+                                v2::font_regular(13.0),
+                                sub_body_col,
+                            );
+                            let t_min = Rect::from_min_size(Pos2::new(c2.max.x - 60.0, c2.min.y + 216.0), Vec2::new(44.0, 26.0));
+                            if v2::toggle_switch_enabled(ui, t_min, "set_start_min", &mut self.settings.start_minimized, tray_on) {
+                                changed = true;
+                            }
+
+                            // Divider
+                            let p = ui.painter();
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 268.0), Vec2::new(w - 32.0, 1.0)),
+                                CornerRadius::ZERO,
+                                v2::LINE,
+                            );
+
+                            // Low-quota alert segmented control
+                            p.text(
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 285.0),
                                 egui::Align2::LEFT_TOP,
                                 "Low-quota alert",
                                 v2::font_semibold(15.0),
                                 v2::INK,
                             );
                             let seg_outer = Rect::from_min_size(
-                                Pos2::new(c2.min.x + 16.0, c2.min.y + 146.0),
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 316.0),
                                 Vec2::new(w - 32.0, 36.0),
                             );
                             p.rect_filled(seg_outer, CornerRadius::same(10), v2::FIELD);
                             let seg_w = (seg_outer.width() - 18.0) / 4.0;
-                            let tray_on = self.settings.tray_enabled;
                             for (i, (val, lbl)) in [(0u8, "Off"), (10, "10%"), (20, "20%"), (30, "30%")].iter().enumerate() {
                                 let sr = Rect::from_min_size(
                                     Pos2::new(seg_outer.min.x + 3.0 + i as f32 * (seg_w + 4.0), seg_outer.min.y + 3.0),
@@ -5813,7 +5937,7 @@ impl eframe::App for CodexSwitchApp {
                                 v2::BODY,
                                 w - 32.0,
                             );
-                            ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 193.0), desc4, v2::BODY);
+                            ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 363.0), desc4, v2::BODY);
 
                             ui.add_space(16.0);
 
@@ -6994,9 +7118,14 @@ fn main() -> eframe::Result<()> {
         (win_w, win_h)
     };
 
+    let initial_settings = AppSettings::load(&paths.settings_file);
+    let start_hidden =
+        preview_screen.is_none() && initial_settings.tray_enabled && initial_settings.start_minimized;
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([vp_w, vp_h])
         .with_min_inner_size([380.0, 360.0])
+        .with_visible(!start_hidden)
         .with_resizable(true);
     if let Some(icon) = load_window_icon_from_ico(ICON_ICO) {
         viewport = viewport.with_icon(icon);
@@ -7011,6 +7140,8 @@ fn main() -> eframe::Result<()> {
         APP_TITLE,
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            win32::set_tray_egui_ctx(cc.egui_ctx.clone());
             if let Some(sc) = custom_scale {
                 cc.egui_ctx.set_pixels_per_point(sc);
             }
