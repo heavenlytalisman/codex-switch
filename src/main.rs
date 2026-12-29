@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Vec2};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -2749,6 +2749,14 @@ enum PendingAction {
     },
 }
 
+#[derive(Clone, Debug)]
+enum FooterBanner {
+    Success(String),
+    Info(String),
+    Error(String),
+    RelaunchFailed { title: String, detail: String },
+}
+
 enum UiMode {
     Normal,
     Manage,
@@ -2758,6 +2766,7 @@ enum UiMode {
         label_input: String,
         note_input: String,
         browser_login_active: bool,
+        login_error: Option<String>,
     },
 }
 
@@ -2781,7 +2790,12 @@ struct CodexSwitchApp {
     renaming: Option<(String, String)>,
     editing_note: Option<(String, String)>,
     confirm_delete: Option<String>,
-    status_msg: Option<(String, bool)>,
+    footer_banner: Option<FooterBanner>,
+    preview_mode: bool,
+    preview_switching_target: Option<String>,
+    preview_focus_switch: Option<String>,
+    capture_path: Option<PathBuf>,
+    capture_frames: u32,
     worker_tx: mpsc::Sender<WorkerEvent>,
     worker_rx: mpsc::Receiver<WorkerEvent>,
     login_cancel: Option<Arc<AtomicBool>>,
@@ -2833,7 +2847,12 @@ impl CodexSwitchApp {
             renaming: None,
             editing_note: None,
             confirm_delete: None,
-            status_msg: None,
+            footer_banner: None,
+            preview_mode: false,
+            preview_switching_target: None,
+            preview_focus_switch: None,
+            capture_path: None,
+            capture_frames: 0,
             worker_tx,
             worker_rx,
             login_cancel: None,
@@ -2857,7 +2876,20 @@ impl CodexSwitchApp {
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.status_msg = Some((msg.into(), is_error));
+        let text = msg.into();
+        self.footer_banner = Some(if is_error {
+            FooterBanner::Error(text)
+        } else {
+            FooterBanner::Success(text)
+        });
+    }
+
+    fn display_label(&self, name: &str) -> String {
+        self.labels
+            .get(name)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.to_string())
     }
 
     fn read_live_auth(&self) -> Result<Option<ZeroizingBuf>, String> {
@@ -2951,9 +2983,20 @@ impl CodexSwitchApp {
         if target < 0 || target as usize >= self.order.len() {
             return;
         }
+        let other = self.order[target as usize].clone();
+        let moved_label = self.display_label(name);
+        let other_label = self.display_label(&other);
         self.order.swap(idx, target as usize);
-        save_order(&self.paths.order_file, &self.order);
-        self.reload_profiles();
+        if !self.preview_mode {
+            save_order(&self.paths.order_file, &self.order);
+            self.reload_profiles();
+        } else {
+            self.profiles.swap(idx, target as usize);
+        }
+        let dir = if delta < 0 { "above" } else { "below" };
+        self.footer_banner = Some(FooterBanner::Success(format!(
+            "Moved {moved_label} {dir} {other_label}"
+        )));
     }
 
     fn poll_processes(&mut self) {
@@ -3179,6 +3222,7 @@ impl CodexSwitchApp {
             self.order.push(name.clone());
             save_order(&self.paths.order_file, &self.order);
         }
+        let prev_active = self.active_profile.clone();
         if make_active {
             self.active_profile = Some(name.clone());
             let _ = save_active_profile(&self.paths.active_file, Some(&name));
@@ -3186,7 +3230,17 @@ impl CodexSwitchApp {
         self.mode = UiMode::Normal;
         self.reload_profiles();
         self.trigger_usage_refresh();
-        self.set_status(format!("Saved account '{name}'"), false);
+        let saved_label = self.display_label(&name);
+        if !make_active {
+            if let Some(act) = prev_active {
+                let act_label = self.display_label(&act);
+                self.footer_banner = Some(FooterBanner::Success(format!(
+                    "Saved {saved_label}. {act_label} is still active."
+                )));
+                return;
+            }
+        }
+        self.footer_banner = Some(FooterBanner::Success(format!("Saved {saved_label}")));
     }
 
     #[cfg(windows)]
@@ -3287,11 +3341,14 @@ impl CodexSwitchApp {
         let launch_target = resolve_codex_launch_target(&self.paths);
         if was_running || launch_target.is_some() {
             if let Some(cmd) = launch_target {
-                if let Err(e) = win32::shell_execute_open(&cmd) {
+                if let Err(_e) = win32::shell_execute_open(&cmd) {
                     if let Some(out_buf) = &latest_outgoing {
                         let _ = fs::write(self.paths.auth_json(), out_buf.as_slice());
                     }
-                    self.set_status(format!("Launch failed (rolled back): {e}"), true);
+                    self.footer_banner = Some(FooterBanner::RelaunchFailed {
+                        title: "Codex couldn\u{2019}t reopen".to_string(),
+                        detail: "Open Codex and check the login before retrying.".to_string(),
+                    });
                     return;
                 }
                 if let Some(rect) = saved_rect {
@@ -3359,15 +3416,22 @@ impl CodexSwitchApp {
                 WorkerEvent::RefreshComplete => {
                     self.refreshing = false;
                 }
-                WorkerEvent::AutoResetDone { profile, outcome } => match outcome {
-                    Ok(out) => {
-                        self.set_status(format!("Auto-reset {profile}: {out}"), false);
-                        self.trigger_usage_refresh();
+                WorkerEvent::AutoResetDone { profile, outcome } => {
+                    let label = self.display_label(&profile);
+                    match outcome {
+                        Ok(_) => {
+                            self.footer_banner = Some(FooterBanner::Success(format!(
+                                "Used a reset credit for {label}"
+                            )));
+                            self.trigger_usage_refresh();
+                        }
+                        Err(_) => {
+                            self.footer_banner = Some(FooterBanner::Error(format!(
+                                "{label} couldn\u{2019}t use a reset credit"
+                            )));
+                        }
                     }
-                    Err(e) => {
-                        self.set_status(format!("Auto-reset {profile} failed: {e}"), true);
-                    }
-                },
+                }
                 WorkerEvent::BrowserLoginFinished { result } => {
                     self.login_cancel = None;
                     let (name_in, label_in, note_in) = match &self.mode {
@@ -3385,14 +3449,22 @@ impl CodexSwitchApp {
                             self.save_auth_buf(buf, &name_in, &label_in, &note_in, make_active);
                         }
                         Err(e) => {
+                            let friendly = if e.contains("timed out") {
+                                "Browser sign-in timed out after five minutes. Your entries are still here.".to_string()
+                            } else {
+                                e
+                            };
                             if let UiMode::AddAccount {
                                 ref mut browser_login_active,
+                                ref mut login_error,
                                 ..
                             } = self.mode
                             {
                                 *browser_login_active = false;
+                                *login_error = Some(friendly);
+                            } else {
+                                self.footer_banner = Some(FooterBanner::Error(friendly));
                             }
-                            self.set_status(e, true);
                         }
                     }
                 }
@@ -3454,148 +3526,126 @@ impl CodexSwitchApp {
 }
 
 // ---------------------------------------------------------------------------
-// Modern Minimalist Theme & Native Font Setup
+// V2 Design System (Palette, Typography, SVG Glyphs, Pixel Portraits, Widgets)
 // ---------------------------------------------------------------------------
 
-mod theme {
-    use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
+mod v2 {
+    use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 
-    pub const BG_CANVAS: Color32 = Color32::from_rgb(14, 14, 16);
-    pub const BG_SURFACE: Color32 = Color32::from_rgb(22, 22, 26);
-    pub const BG_SURFACE_HOVER: Color32 = Color32::from_rgb(28, 28, 33);
-    pub const BG_ACTIVE: Color32 = Color32::from_rgb(20, 26, 24);
-    pub const BG_INPUT: Color32 = Color32::from_rgb(16, 16, 19);
-    pub const BG_BADGE: Color32 = Color32::from_rgb(32, 32, 38);
-    pub const BG_TRACK: Color32 = Color32::from_rgb(34, 34, 40);
+    // Dark palette (primary) from design/v2/reference.json
+    pub const SHELL: Color32 = Color32::from_rgb(0x24, 0x25, 0x27);
+    pub const SHEET: Color32 = Color32::from_rgb(0x30, 0x31, 0x34);
+    pub const LINE: Color32 = Color32::from_rgb(0x45, 0x46, 0x49);
+    pub const INK: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF6);
+    pub const BODY: Color32 = Color32::from_rgb(0xC7, 0xC9, 0xCE);
+    pub const META: Color32 = Color32::from_rgb(0xAA, 0xAD, 0xB5);
+    pub const ACCENT: Color32 = Color32::from_rgb(0x63, 0xE0, 0xB4);
+    pub const ACCENT_INK: Color32 = Color32::from_rgb(0x0B, 0x32, 0x27);
+    pub const BUTTON: Color32 = Color32::from_rgb(0x44, 0x45, 0x48);
+    pub const BUTTON_EDGE: Color32 = Color32::from_rgb(0x56, 0x57, 0x5A);
+    pub const HOVER: Color32 = Color32::from_rgb(0x55, 0x57, 0x5D);
+    pub const FIELD: Color32 = Color32::from_rgb(0x23, 0x24, 0x27);
+    pub const FIELD_EDGE: Color32 = Color32::from_rgb(0x78, 0x7B, 0x82);
+    pub const TRACK: Color32 = Color32::from_rgb(0x52, 0x54, 0x59);
+    pub const LOW: Color32 = Color32::from_rgb(0xFF, 0x91, 0x8A);
+    pub const WARN: Color32 = Color32::from_rgb(0xFF, 0xC2, 0x76);
+    pub const CRITICAL: Color32 = Color32::from_rgb(0x56, 0x2E, 0x30);
+    pub const DISABLED: Color32 = Color32::from_rgb(0x35, 0x36, 0x38);
+    pub const KNOB: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 
-    pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(36, 36, 42);
-    pub const BORDER_HOVER: Color32 = Color32::from_rgb(56, 56, 66);
-    pub const BORDER_ACTIVE: Color32 = Color32::from_rgb(34, 72, 58);
+    pub fn semibold_family() -> FontFamily {
+        FontFamily::Name("semibold".into())
+    }
 
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 246);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122);
+    pub fn font_regular(size: f32) -> FontId {
+        FontId::new(size, FontFamily::Proportional)
+    }
 
-    pub const ACCENT: Color32 = Color32::from_rgb(16, 185, 129);
-    pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
-    pub const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
-    pub const DANGER_BG: Color32 = Color32::from_rgb(42, 20, 22);
+    pub fn font_semibold(size: f32) -> FontId {
+        FontId::new(size, semibold_family())
+    }
 
-    pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(244, 244, 246);
-    pub const BTN_PRIMARY_FG: Color32 = Color32::from_rgb(14, 14, 16);
+    pub fn rt_reg(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+        RichText::new(s).font(font_regular(size)).color(color)
+    }
 
-    pub fn install_native_font(ctx: &egui::Context) {
-        let candidates = [
-            r"C:\Windows\Fonts\SegUIVar.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-        ];
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
-                let mut fonts = egui::FontDefinitions::default();
-                fonts.font_data.insert(
-                    "segoe".to_owned(),
-                    egui::FontData::from_owned(bytes).into(),
-                );
-                if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    fam.insert(0, "segoe".to_owned());
-                }
-                ctx.set_fonts(fonts);
-                break;
+    pub fn rt_semi(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+        RichText::new(s).font(font_semibold(size)).color(color)
+    }
+
+    pub fn install_fonts(ctx: &egui::Context) {
+        let mut fonts = egui::FontDefinitions::default();
+        let regular_loaded = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\SegUIVar.ttf"))
+            .ok();
+        let semibold_loaded = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
+            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf"))
+            .ok();
+
+        if let Some(bytes) = regular_loaded {
+            fonts
+                .font_data
+                .insert("segoe_reg".to_owned(), egui::FontData::from_owned(bytes).into());
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.insert(0, "segoe_reg".to_owned());
             }
         }
+        let mut semi_list = Vec::new();
+        if let Some(bytes) = semibold_loaded {
+            fonts
+                .font_data
+                .insert("segoe_semi".to_owned(), egui::FontData::from_owned(bytes).into());
+            semi_list.push("segoe_semi".to_owned());
+        }
+        if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+            semi_list.extend(prop.iter().cloned());
+        }
+        fonts.families.insert(semibold_family(), semi_list);
+        ctx.set_fonts(fonts);
     }
 
     pub fn apply_visuals(ctx: &egui::Context) {
         let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.interact_size.y = 26.0;
         style.spacing.scroll = egui::style::ScrollStyle::floating();
 
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG_CANVAS;
-        visuals.window_fill = BG_CANVAS;
-        visuals.extreme_bg_color = BG_INPUT;
-        visuals.faint_bg_color = BG_SURFACE;
-        visuals.override_text_color = Some(TEXT_PRIMARY);
-        visuals.selection.bg_fill = Color32::from_rgb(36, 56, 49);
-        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-
-        let r7 = CornerRadius::same(7);
-        visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_HAIRLINE);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-        visuals.widgets.noninteractive.corner_radius = r7;
-
-        visuals.widgets.inactive.bg_fill = BG_SURFACE;
-        visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_HAIRLINE);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-        visuals.widgets.inactive.corner_radius = r7;
-
-        visuals.widgets.hovered.bg_fill = BG_SURFACE_HOVER;
-        visuals.widgets.hovered.weak_bg_fill = BG_SURFACE_HOVER;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-        visuals.widgets.hovered.corner_radius = r7;
+        visuals.panel_fill = SHELL;
+        visuals.window_fill = SHELL;
+        visuals.extreme_bg_color = FIELD;
+        visuals.faint_bg_color = SHEET;
+        visuals.override_text_color = Some(INK);
+        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x63, 0xE0, 0xB4, 60);
+        visuals.selection.stroke = Stroke::new(1.5_f32, ACCENT);
+        visuals.text_cursor.stroke = Stroke::new(1.5_f32, ACCENT);
+        visuals.widgets.noninteractive.bg_fill = SHEET;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, BODY);
+        visuals.widgets.inactive.bg_fill = FIELD;
+        visuals.widgets.inactive.weak_bg_fill = FIELD;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_EDGE);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
+        visuals.widgets.hovered.bg_fill = FIELD;
+        visuals.widgets.hovered.weak_bg_fill = FIELD;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BODY);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, INK);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
         visuals.widgets.hovered.expansion = 0.0_f32;
-
-        visuals.widgets.active.bg_fill = Color32::from_rgb(36, 36, 42);
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(36, 36, 42);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-        visuals.widgets.active.corner_radius = r7;
+        visuals.widgets.active.bg_fill = FIELD;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK);
+        visuals.widgets.active.corner_radius = CornerRadius::same(9);
         visuals.widgets.active.expansion = 0.0_f32;
 
         style.visuals = visuals;
         ctx.set_style(style);
     }
 
-    pub fn primary_button(label: &str) -> egui::Button<'_> {
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(BTN_PRIMARY_FG))
-            .fill(BTN_PRIMARY_BG)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(7))
-    }
-
-    pub fn secondary_button(label: &str) -> egui::Button<'_> {
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-            .corner_radius(CornerRadius::same(7))
-    }
-
-    pub fn ghost_button(label: &str, selected: bool) -> egui::Button<'_> {
-        let (fill, stroke, fg) = if selected {
-            (
-                BG_SURFACE_HOVER,
-                Stroke::new(1.0_f32, BORDER_HOVER),
-                TEXT_PRIMARY,
-            )
-        } else {
-            (Color32::TRANSPARENT, Stroke::NONE, TEXT_SECONDARY)
-        };
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(fg))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(7))
-    }
-
-    pub fn danger_button(label: &str) -> egui::Button<'_> {
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(DANGER))
-            .fill(DANGER_BG)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(76, 32, 36)))
-            .corner_radius(CornerRadius::same(7))
-    }
-
-    pub fn paint_status_dot(ui: &mut egui::Ui, color: Color32) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-        ui.painter().circle_filled(rect.center(), 3.0_f32, color);
-    }
-
     pub fn quota_color(pct: u8) -> Color32 {
         if pct <= 15 {
-            DANGER
+            LOW
         } else if pct <= 35 {
             WARN
         } else {
@@ -3603,263 +3653,1235 @@ mod theme {
         }
     }
 
-    pub fn paint_usage_row(ui: &mut egui::Ui, label: &str, pct: u8, reset_str: &str) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_sized(
-                [22.0, 14.0],
-                egui::Label::new(egui::RichText::new(label).size(11.0).color(TEXT_MUTED)),
-            );
-            let bar_w = (ui.available_width() - 96.0).max(60.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 5.0), egui::Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(rect, CornerRadius::same(3), BG_TRACK);
-            if pct > 0 {
-                let fill_w = (bar_w * (pct as f32 / 100.0)).max(4.0);
-                let fill_rect =
-                    egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
-                p.rect_filled(fill_rect, CornerRadius::same(3), quota_color(pct));
-            }
-            ui.add_sized(
-                [30.0, 14.0],
-                egui::Label::new(
-                    egui::RichText::new(format!("{pct}%"))
-                        .size(11.0)
-                        .color(TEXT_PRIMARY),
-                ),
-            );
-            ui.label(
-                egui::RichText::new(reset_str)
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-            );
-        });
+    pub fn quota_text_color(pct: u8) -> Color32 {
+        if pct <= 15 {
+            LOW
+        } else if pct <= 35 {
+            WARN
+        } else {
+            INK
+        }
     }
 
-    pub fn paint_empty_glyph(ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(12), BG_SURFACE);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, BORDER_HAIRLINE),
+    // --- Pixel Portraits (7x7 on 32x32 grid with 2pt inset, 4x4 integer pixels) ---
+
+    const PORTRAIT_STUDIO: [&str; 7] = [
+        "0110110",
+        "1101011",
+        "1000001",
+        "0111110",
+        "0011100",
+        "1101011",
+        "0110110",
+    ];
+    const PORTRAIT_PERSONAL: [&str; 7] = [
+        "0011100",
+        "0100010",
+        "1011101",
+        "1010101",
+        "0111110",
+        "0011100",
+        "0100010",
+    ];
+    const PORTRAIT_RESEARCH: [&str; 7] = [
+        "0010100",
+        "1111111",
+        "1011101",
+        "1100011",
+        "0101010",
+        "1110111",
+        "1000001",
+    ];
+    const PORTRAIT_SANDBOX: [&str; 7] = [
+        "1100011",
+        "0111110",
+        "1001001",
+        "1011101",
+        "1001001",
+        "0111110",
+        "1100011",
+    ];
+
+    pub fn portrait_for_id(id: &str) -> &'static [&'static str; 7] {
+        match id.to_ascii_lowercase().as_str() {
+            "studio" => &PORTRAIT_STUDIO,
+            "personal" => &PORTRAIT_PERSONAL,
+            "research" | "lab" => &PORTRAIT_RESEARCH,
+            "sandbox" => &PORTRAIT_SANDBOX,
+            other => {
+                // Deterministic FNV-1a hash so portrait stays stable across rename/move/switch
+                let mut h: u32 = 2166136261;
+                for b in other.bytes() {
+                    h ^= b as u32;
+                    h = h.wrapping_mul(16777619);
+                }
+                match h % 4 {
+                    0 => &PORTRAIT_STUDIO,
+                    1 => &PORTRAIT_PERSONAL,
+                    2 => &PORTRAIT_RESEARCH,
+                    _ => &PORTRAIT_SANDBOX,
+                }
+            }
+        }
+    }
+
+    pub fn paint_avatar(painter: &egui::Painter, rect: Rect, profile_id: &str, color: Color32) {
+        let pattern = portrait_for_id(profile_id);
+        let ox = rect.min.x.round() + 2.0;
+        let oy = rect.min.y.round() + 2.0;
+        for (row, line) in pattern.iter().enumerate() {
+            for (col, ch) in line.bytes().enumerate() {
+                if ch == b'1' {
+                    let cell = Rect::from_min_size(
+                        Pos2::new(ox + col as f32 * 4.0, oy + row as f32 * 4.0),
+                        Vec2::new(4.0, 4.0),
+                    );
+                    painter.rect_filled(cell, CornerRadius::ZERO, color);
+                }
+            }
+        }
+    }
+
+    // --- SVG Vector Path Renderer (exact paths from design/v2/reference.json) ---
+
+    #[derive(Copy, Clone)]
+    pub enum Icon {
+        Monogram,
+        Plus,
+        Settings,
+        Tick,
+        Desktop,
+        Refresh,
+        Restart,
+        Browser,
+        Lock,
+        Back,
+        Time,
+        Up,
+        Down,
+        Pencil,
+        Note,
+        Trash,
+        Alert,
+        Terminal,
+    }
+
+    impl Icon {
+        fn spec(self) -> (f32, f32, &'static str) {
+            match self {
+                Icon::Monogram => (24.0, 0.0, "M7.5 1.5L22.5 1.5L18 6L7.5 6C6.67 6 6 6.67 6 7.5L6 8.25C6 9.08 6.67 9.75 7.5 9.75L12 9.75L7.5 14.25C4.19 14.25 1.5 11.56 1.5 8.25L1.5 7.5C1.5 4.19 4.19 1.5 7.5 1.5ZM16.5 22.5L1.5 22.5L6 18L16.5 18C17.33 18 18 17.33 18 16.5L18 15.75C18 14.92 17.33 14.25 16.5 14.25L12 14.25L16.5 9.75C19.81 9.75 22.5 12.44 22.5 15.75L22.5 16.5C22.5 19.81 19.81 22.5 16.5 22.5Z"),
+                Icon::Plus => (16.0, 1.55, "M2.67 8L13.33 8M8 2.67L8 13.33"),
+                Icon::Settings => (20.0, 1.55, "M7.78 3.33L8.33 1.67L11.67 1.67L12.22 3.33L14 4.22L15.78 3.78L17.67 6.78L16.44 8.22L16.44 11.78L17.67 13.22L15.78 16.22L14 15.78L12.22 16.67L11.67 18.33L8.33 18.33L7.78 16.67L6 15.78L4.22 16.22L2.33 13.22L3.56 11.78L3.56 8.22L2.33 6.78L4.22 3.78L6 4.22L7.78 3.33ZM13.33 10C13.33 11.84 11.84 13.33 10 13.33C8.16 13.33 6.67 11.84 6.67 10C6.67 8.16 8.16 6.67 10 6.67C11.84 6.67 13.33 8.16 13.33 10Z"),
+                Icon::Tick => (16.0, 1.55, "M2.4 8L6.13 11.73L13.33 4.53"),
+                Icon::Desktop => (16.0, 1.55, "M2.67 2.22L13.33 2.22C14.22 2.22 14.67 2.67 14.67 3.56L14.67 9.78C14.67 10.67 14.22 11.11 13.33 11.11L2.67 11.11C1.78 11.11 1.33 10.67 1.33 9.78L1.33 3.56C1.33 2.67 1.78 2.22 2.67 2.22ZM8 11.11L8 13.78M5.33 13.78L10.67 13.78"),
+                Icon::Refresh => (16.0, 1.55, "M12.98 4.89C11.55 2.56 8.69 1.55 6.11 2.46C3.54 3.38 1.96 5.97 2.32 8.68C2.69 11.38 4.9 13.47 7.62 13.67C10.35 13.87 12.84 12.14 13.6 9.51M13.16 1.6L13.16 5.16L9.6 5.16"),
+                Icon::Restart => (16.0, 1.55, "M3.56 3.56C5.31 1.66 8.11 1.15 10.41 2.31C12.72 3.48 13.97 6.04 13.48 8.57C12.99 11.11 10.87 13.01 8.29 13.23C5.72 13.45 3.31 11.93 2.4 9.51M2.67 1.33L2.67 4.89L6.22 4.89"),
+                Icon::Browser => (16.0, 1.55, "M14.22 8C14.22 10.22 13.04 12.28 11.11 13.39C9.19 14.5 6.81 14.5 4.89 13.39C2.96 12.28 1.78 10.22 1.78 8C1.78 5.78 2.96 3.72 4.89 2.61C6.81 1.5 9.19 1.5 11.11 2.61C13.04 3.72 14.22 5.78 14.22 8ZM1.78 8L14.22 8M8 1.78C4.27 5.33 4.27 10.67 8 14.22C11.73 10.67 11.73 5.33 8 1.78"),
+                Icon::Lock => (16.0, 1.55, "M3.56 7.11L12.44 7.11C13.04 7.11 13.33 7.41 13.33 8L13.33 13.33C13.33 13.93 13.04 14.22 12.44 14.22L3.56 14.22C2.96 14.22 2.67 13.93 2.67 13.33L2.67 8C2.67 7.41 2.96 7.11 3.56 7.11ZM4.44 7.11L4.44 5.33C4.44 3.37 6.04 1.78 8 1.78C9.96 1.78 11.56 3.37 11.56 5.33L11.56 7.11M8 9.78L8 11.56"),
+                Icon::Back => (16.0, 1.55, "M10.22 2.67L4.89 8L10.22 13.33"),
+                Icon::Time => (16.0, 1.55, "M14.22 8C14.22 10.22 13.04 12.28 11.11 13.39C9.19 14.5 6.81 14.5 4.89 13.39C2.96 12.28 1.78 10.22 1.78 8C1.78 5.78 2.96 3.72 4.89 2.61C6.81 1.5 9.19 1.5 11.11 2.61C13.04 3.72 14.22 5.78 14.22 8ZM8 4.44L8 8L10.67 9.78"),
+                Icon::Up => (15.0, 1.55, "M2.92 9.58L7.5 5L12.08 9.58"),
+                Icon::Down => (15.0, 1.55, "M2.92 5.42L7.5 10L12.08 5.42"),
+                Icon::Pencil => (16.0, 1.55, "M1.78 14.22L2.67 10.67L11.56 1.78C12 1.33 12.44 1.33 12.89 1.78L14.22 3.11C14.67 3.56 14.67 4 14.22 4.44L5.33 13.33L1.78 14.22ZM9.78 3.56L12.44 6.22"),
+                Icon::Note => (16.0, 1.55, "M3.11 1.78L12.89 1.78C13.78 1.78 14.22 2.22 14.22 3.11L14.22 9.78L9.78 14.22L3.11 14.22C2.22 14.22 1.78 13.78 1.78 12.89L1.78 3.11C1.78 2.22 2.22 1.78 3.11 1.78ZM9.78 14.22L9.78 9.78L14.22 9.78M4.44 5.33L11.56 5.33M4.44 8L8 8"),
+                Icon::Trash => (16.0, 1.55, "M1.78 4.44L14.22 4.44M6.22 4.44L6.22 1.78L9.78 1.78L9.78 4.44M3.56 4.44L4.44 14.22L11.56 14.22L12.44 4.44M6.67 7.56L6.67 11.56M9.33 7.56L9.33 11.56"),
+                Icon::Alert => (16.0, 1.55, "M14.22 8C14.22 10.22 13.04 12.28 11.11 13.39C9.19 14.5 6.81 14.5 4.89 13.39C2.96 12.28 1.78 10.22 1.78 8C1.78 5.78 2.96 3.72 4.89 2.61C6.81 1.5 9.19 1.5 11.11 2.61C13.04 3.72 14.22 5.78 14.22 8ZM8 4.89L8 8.44M8 11.11L8 11.2"),
+                Icon::Terminal => (16.0, 1.55, "M2.22 2.67L7.11 7.56L2.22 12.44M8.44 12.44L13.78 12.44"),
+            }
+        }
+    }
+
+    fn parse_svg_subpaths(d: &str) -> Vec<(Vec<Pos2>, bool)> {
+        let mut subpaths: Vec<(Vec<Pos2>, bool)> = Vec::new();
+        let mut cur: Vec<Pos2> = Vec::new();
+        let mut last = Pos2::ZERO;
+        let bytes = d.as_bytes();
+        let mut i = 0usize;
+        let mut cmd = b' ';
+
+        let skip_sep = |i: &mut usize| {
+            while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
+                *i += 1;
+            }
+        };
+        let read_f32 = |i: &mut usize| -> Option<f32> {
+            skip_sep(i);
+            let start = *i;
+            if *i < bytes.len() && (bytes[*i] == b'-' || bytes[*i] == b'+') {
+                *i += 1;
+            }
+            while *i < bytes.len() && (bytes[*i].is_ascii_digit() || bytes[*i] == b'.') {
+                *i += 1;
+            }
+            if *i == start {
+                return None;
+            }
+            std::str::from_utf8(&bytes[start..*i]).ok()?.parse().ok()
+        };
+
+        while i < bytes.len() {
+            skip_sep(&mut i);
+            if i >= bytes.len() {
+                break;
+            }
+            let b = bytes[i];
+            if b.is_ascii_alphabetic() {
+                cmd = b;
+                i += 1;
+            }
+            match cmd {
+                b'M' => {
+                    if !cur.is_empty() {
+                        subpaths.push((std::mem::take(&mut cur), false));
+                    }
+                    if let (Some(x), Some(y)) = (read_f32(&mut i), read_f32(&mut i)) {
+                        last = Pos2::new(x, y);
+                        cur.push(last);
+                        cmd = b'L';
+                    }
+                }
+                b'L' => {
+                    if let (Some(x), Some(y)) = (read_f32(&mut i), read_f32(&mut i)) {
+                        last = Pos2::new(x, y);
+                        cur.push(last);
+                    }
+                }
+                b'C' => {
+                    if let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
+                        read_f32(&mut i),
+                        read_f32(&mut i),
+                        read_f32(&mut i),
+                        read_f32(&mut i),
+                        read_f32(&mut i),
+                        read_f32(&mut i),
+                    ) {
+                        let p0 = last;
+                        let p1 = Pos2::new(x1, y1);
+                        let p2 = Pos2::new(x2, y2);
+                        let p3 = Pos2::new(x3, y3);
+                        let steps = 10;
+                        for s in 1..=steps {
+                            let t = s as f32 / steps as f32;
+                            let mt = 1.0 - t;
+                            let x = mt * mt * mt * p0.x
+                                + 3.0 * mt * mt * t * p1.x
+                                + 3.0 * mt * t * t * p2.x
+                                + t * t * t * p3.x;
+                            let y = mt * mt * mt * p0.y
+                                + 3.0 * mt * mt * t * p1.y
+                                + 3.0 * mt * t * t * p2.y
+                                + t * t * t * p3.y;
+                            cur.push(Pos2::new(x, y));
+                        }
+                        last = p3;
+                    }
+                }
+                b'Z' | b'z' => {
+                    if !cur.is_empty() {
+                        subpaths.push((std::mem::take(&mut cur), true));
+                    }
+                    cmd = b' ';
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        if !cur.is_empty() {
+            subpaths.push((cur, false));
+        }
+        subpaths
+    }
+
+    fn triangulate_ear_clip(poly: &[Pos2], color: Color32) -> egui::Mesh {
+        let mut pts: Vec<Pos2> = Vec::with_capacity(poly.len());
+        for &p in poly {
+            if pts.last().map(|l| l.distance(p) > 0.05).unwrap_or(true) {
+                pts.push(p);
+            }
+        }
+        if pts.len() >= 2 && pts.first().unwrap().distance(*pts.last().unwrap()) <= 0.05 {
+            pts.pop();
+        }
+        let mut mesh = egui::Mesh::default();
+        if pts.len() < 3 {
+            return mesh;
+        }
+        // Signed area in screen space (Y down): positive => clockwise
+        let mut area = 0.0_f32;
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            area += a.x * b.y - b.x * a.y;
+        }
+        if area < 0.0 {
+            pts.reverse();
+        }
+        for &p in &pts {
+            mesh.colored_vertex(p, color);
+        }
+        let mut idx: Vec<usize> = (0..pts.len()).collect();
+        let cross = |a: Pos2, b: Pos2, c: Pos2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        let point_in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| {
+            let d1 = cross(a, b, p);
+            let d2 = cross(b, c, p);
+            let d3 = cross(c, a, p);
+            d1 >= -1e-4 && d2 >= -1e-4 && d3 >= -1e-4
+        };
+
+        let mut guard = 0usize;
+        while idx.len() > 3 && guard < 2000 {
+            guard += 1;
+            let mut clipped = false;
+            for i in 0..idx.len() {
+                let prev = idx[(i + idx.len() - 1) % idx.len()];
+                let curr = idx[i];
+                let next = idx[(i + 1) % idx.len()];
+                let (a, b, c) = (pts[prev], pts[curr], pts[next]);
+                if cross(a, b, c) <= 1e-4 {
+                    continue;
+                }
+                let contains_other = idx
+                    .iter()
+                    .any(|&k| k != prev && k != curr && k != next && point_in_tri(pts[k], a, b, c));
+                if !contains_other {
+                    mesh.add_triangle(prev as u32, curr as u32, next as u32);
+                    idx.remove(i);
+                    clipped = true;
+                    break;
+                }
+            }
+            if !clipped {
+                break;
+            }
+        }
+        if idx.len() == 3 {
+            mesh.add_triangle(idx[0] as u32, idx[1] as u32, idx[2] as u32);
+        }
+        mesh
+    }
+
+    pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+        let (grid, sw, d) = icon.spec();
+        let sx = rect.width() / grid;
+        let sy = rect.height() / grid;
+        let subpaths = parse_svg_subpaths(d);
+        for (pts, closed) in subpaths {
+            let mapped: Vec<Pos2> = pts
+                .into_iter()
+                .map(|p| Pos2::new(rect.min.x + p.x * sx, rect.min.y + p.y * sy))
+                .collect();
+            if sw <= 0.0 {
+                let mesh = triangulate_ear_clip(&mapped, color);
+                painter.add(egui::Shape::mesh(mesh));
+            } else {
+                let stroke = Stroke::new(sw * sx.min(sy), color);
+                if closed {
+                    painter.add(egui::Shape::closed_line(mapped, stroke));
+                } else {
+                    painter.add(egui::Shape::line(mapped, stroke));
+                }
+            }
+        }
+    }
+
+    // --- Reusable V2 Controls ---
+
+    pub fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: u8) {
+        painter.rect_stroke(
+            rect.expand(4.0),
+            CornerRadius::same(radius + 3),
+            Stroke::new(2.0_f32, ACCENT),
             egui::StrokeKind::Inside,
         );
-        let c = rect.center();
-        let top_y = c.y - 5.0;
-        let bot_y = c.y + 5.0;
-        let left_x = c.x - 10.0;
-        let right_x = c.x + 10.0;
-        let s_accent = Stroke::new(1.6_f32, ACCENT);
-        let s_muted = Stroke::new(1.6_f32, TEXT_SECONDARY);
-        p.line_segment(
-            [egui::pos2(left_x, top_y), egui::pos2(right_x, top_y)],
-            s_accent,
-        );
-        p.line_segment(
-            [
-                egui::pos2(right_x - 4.0, top_y - 3.5),
-                egui::pos2(right_x, top_y),
-            ],
-            s_accent,
-        );
-        p.line_segment(
-            [
-                egui::pos2(right_x - 4.0, top_y + 3.5),
-                egui::pos2(right_x, top_y),
-            ],
-            s_accent,
-        );
-        p.line_segment(
-            [egui::pos2(right_x, bot_y), egui::pos2(left_x, bot_y)],
-            s_muted,
-        );
-        p.line_segment(
-            [
-                egui::pos2(left_x + 4.0, bot_y - 3.5),
-                egui::pos2(left_x, bot_y),
-            ],
-            s_muted,
-        );
-        p.line_segment(
-            [
-                egui::pos2(left_x + 4.0, bot_y + 3.5),
-                egui::pos2(left_x, bot_y),
-            ],
-            s_muted,
-        );
     }
 
-    pub fn header_frame() -> egui::Frame {
-        egui::Frame::new()
-            .fill(BG_CANVAS)
-            .inner_margin(Margin::symmetric(14, 10))
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub enum BtnStyle {
+        Primary,   // accent fill, accentInk text
+        Secondary, // button fill, buttonEdge border, ink text
+        Ghost,     // transparent, body text (hover fill)
+        GhostAccent,
+        Critical,  // critical fill, low text
     }
 
-    pub fn footer_frame() -> egui::Frame {
-        egui::Frame::new()
-            .fill(BG_CANVAS)
-            .inner_margin(Margin::symmetric(14, 8))
+    pub fn button_at(
+        ui: &mut egui::Ui,
+        rect: Rect,
+        id_salt: impl std::hash::Hash,
+        label: &str,
+        icon: Option<(Icon, f32)>,
+        style: BtnStyle,
+        enabled: bool,
+        radius: u8,
+        force_focus: bool,
+    ) -> egui::Response {
+        let id = ui.make_persistent_id(id_salt);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let resp = ui.interact(rect, id, sense);
+        if enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let (fill, stroke, fg) = if !enabled {
+            match style {
+                BtnStyle::Ghost | BtnStyle::GhostAccent => (Color32::TRANSPARENT, Stroke::NONE, META),
+                _ => (DISABLED, Stroke::NONE, META),
+            }
+        } else {
+            let hov = resp.hovered();
+            match style {
+                BtnStyle::Primary => (
+                    if hov {
+                        Color32::from_rgb(0x74, 0xE8, 0xBE)
+                    } else {
+                        ACCENT
+                    },
+                    Stroke::NONE,
+                    ACCENT_INK,
+                ),
+                BtnStyle::Secondary => (
+                    if hov { HOVER } else { BUTTON },
+                    Stroke::new(1.0_f32, BUTTON_EDGE),
+                    INK,
+                ),
+                BtnStyle::Ghost => (
+                    if hov { HOVER } else { Color32::TRANSPARENT },
+                    Stroke::NONE,
+                    if hov { INK } else { BODY },
+                ),
+                BtnStyle::GhostAccent => (
+                    if hov { HOVER } else { Color32::TRANSPARENT },
+                    Stroke::NONE,
+                    ACCENT,
+                ),
+                BtnStyle::Critical => (
+                    if hov {
+                        Color32::from_rgb(0x68, 0x35, 0x38)
+                    } else {
+                        CRITICAL
+                    },
+                    Stroke::NONE,
+                    LOW,
+                ),
+            }
+        };
+
+        let painter = ui.painter();
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(radius), fill);
+        }
+        if stroke != Stroke::NONE {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        if force_focus || (enabled && resp.has_focus()) {
+            paint_focus_ring(painter, rect, radius);
+        }
+
+        let font = font_semibold(14.0);
+        let galley = if !label.is_empty() {
+            Some(painter.layout_no_wrap(label.to_string(), font, fg))
+        } else {
+            None
+        };
+        let icon_w = icon.map(|(_, s)| s).unwrap_or(0.0);
+        let gap = if icon.is_some() && galley.is_some() {
+            5.0
+        } else {
+            0.0
+        };
+        let text_w = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+        let total_w = icon_w + gap + text_w;
+        let start_x = rect.center().x - total_w / 2.0;
+
+        if let Some((ic, sz)) = icon {
+            let ic_rect = Rect::from_min_size(
+                Pos2::new(start_x, rect.center().y - sz / 2.0),
+                Vec2::new(sz, sz),
+            );
+            paint_icon(painter, ic_rect, ic, fg);
+        }
+        if let Some(g) = galley {
+            let tx = start_x + icon_w + gap;
+            let ty = rect.center().y - g.size().y / 2.0 - 0.5;
+            painter.galley(Pos2::new(tx, ty), g, fg);
+        }
+        resp
+    }
+
+    pub fn icon_button_at(
+        ui: &mut egui::Ui,
+        rect: Rect,
+        id_salt: impl std::hash::Hash,
+        icon: Icon,
+        icon_size: f32,
+        enabled: bool,
+        filled: bool,
+        radius: u8,
+        tooltip: &str,
+    ) -> egui::Response {
+        let id = ui.make_persistent_id(id_salt);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let resp = ui.interact(rect, id, sense);
+        if enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let painter = ui.painter();
+        let bg = if !enabled {
+            if filled {
+                DISABLED
+            } else {
+                Color32::TRANSPARENT
+            }
+        } else if resp.hovered() {
+            HOVER
+        } else if filled {
+            BUTTON
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if !enabled {
+            Color32::from_rgb(0x6C, 0x6E, 0x74)
+        } else if resp.hovered() {
+            INK
+        } else {
+            BODY
+        };
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(radius), bg);
+        }
+        if enabled && resp.has_focus() {
+            paint_focus_ring(painter, rect, radius);
+        }
+        let ic_rect = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
+        paint_icon(painter, ic_rect, icon, fg);
+        resp.on_hover_text(tooltip)
+    }
+
+    pub fn toggle_switch(
+        ui: &mut egui::Ui,
+        rect: Rect,
+        id_salt: impl std::hash::Hash,
+        on: &mut bool,
+    ) -> bool {
+        let id = ui.make_persistent_id(id_salt);
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let mut changed = false;
+        if resp.clicked() {
+            *on = !*on;
+            changed = true;
+        }
+        let painter = ui.painter();
+        let (bg, knob_col, kx) = if *on {
+            (ACCENT, ACCENT_INK, rect.max.x - 13.0)
+        } else {
+            (FIELD_EDGE, KNOB, rect.min.x + 13.0)
+        };
+        painter.rect_filled(rect, CornerRadius::same(13), bg);
+        painter.circle_filled(Pos2::new(kx, rect.center().y), 10.0, knob_col);
+        if resp.has_focus() {
+            paint_focus_ring(painter, rect, 13);
+        }
+        changed
+    }
+
+    pub fn paint_truncated_text(
+        ui: &mut egui::Ui,
+        pos: Pos2,
+        max_w: f32,
+        text: &str,
+        font: FontId,
+        color: Color32,
+    ) -> f32 {
+        let painter = ui.painter();
+        let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+        if full.size().x <= max_w {
+            let w = full.size().x;
+            painter.galley(pos, full, color);
+            return w;
+        }
+        // Truncate with ellipsis
+        let mut clipped = String::new();
+        for ch in text.chars() {
+            clipped.push(ch);
+            let test = format!("{clipped}\u{2026}");
+            let g = painter.layout_no_wrap(test, font.clone(), color);
+            if g.size().x > max_w {
+                clipped.pop();
+                break;
+            }
+        }
+        let final_str = format!("{clipped}\u{2026}");
+        let g = painter.layout_no_wrap(final_str, font, color);
+        let size = g.size();
+        painter.galley(pos, g, color);
+        let hover_rect = Rect::from_min_size(pos, size);
+        ui.interact(hover_rect, ui.make_persistent_id((text, pos.x as i32, pos.y as i32)), egui::Sense::hover())
+            .on_hover_text(text);
+        size.x
+    }
+
+    pub fn paint_usage_bar_row(
+        painter: &egui::Painter,
+        x_start: f32,
+        y: f32,
+        content_right: f32,
+        compact: bool,
+        label: &str,
+        pct: Option<u8>,
+        resets_at: Option<u64>,
+        now: u64,
+        missing_copy: &str,
+    ) {
+        // Label at x_start (22pt wide)
+        painter.text(
+            Pos2::new(x_start, y + 1.0),
+            egui::Align2::LEFT_TOP,
+            label,
+            font_semibold(13.0),
+            BODY,
+        );
+        let Some(p) = pct else {
+            painter.text(
+                Pos2::new(x_start + 30.0, y + 1.0),
+                egui::Align2::LEFT_TOP,
+                missing_copy,
+                font_regular(13.0),
+                META,
+            );
+            return;
+        };
+
+        let reset_w = if compact { 114.0 } else { 120.0 };
+        let pct_w = 64.0;
+        let reset_right = content_right;
+        let pct_right = reset_right - reset_w - 8.0;
+        let track_x = x_start + 30.0;
+        let track_w = (pct_right - pct_w - 8.0 - track_x).max(60.0);
+        let track_rect = Rect::from_min_size(Pos2::new(track_x, y + 7.0), Vec2::new(track_w, 6.0));
+        painter.rect_filled(track_rect, CornerRadius::same(3), TRACK);
+        if p > 0 {
+            let fill_w = (track_w * (p as f32 / 100.0)).clamp(0.0, track_w);
+            let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
+            painter.rect_filled(fill_rect, CornerRadius::same(3), quota_color(p));
+        }
+
+        painter.text(
+            Pos2::new(pct_right, y + 1.0),
+            egui::Align2::RIGHT_TOP,
+            format!("{p}% left"),
+            font_semibold(13.0),
+            quota_text_color(p),
+        );
+
+        let reset_text = match resets_at {
+            Some(ts) if ts <= now => "Resetting".to_string(),
+            Some(ts) => format!("Resets in {}", super::format_reset_countdown(now, ts)),
+            None => String::new(),
+        };
+        if !reset_text.is_empty() {
+            painter.text(
+                Pos2::new(reset_right, y + 1.0),
+                egui::Align2::RIGHT_TOP,
+                reset_text,
+                font_regular(13.0),
+                BODY,
+            );
+        }
+    }
+
+    pub fn write_bmp_rgba(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), String> {
+        let w = image.width() as u32;
+        let h = image.height() as u32;
+        let pixel_bytes = w * h * 4;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        // BITMAPFILEHEADER (14 bytes)
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes)
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&pixel_bytes.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for px in &image.pixels {
+            out.push(px.b());
+            out.push(px.g());
+            out.push(px.r());
+            out.push(px.a());
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(path, out).map_err(|e| e.to_string())
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fictional Preview Fixtures (for visual parity verification; zero live side effects)
+// ---------------------------------------------------------------------------
+
+impl CodexSwitchApp {
+    fn new_preview(paths: AppPaths, screen: &str, capture: Option<PathBuf>) -> Self {
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let now = now_unix_secs();
+
+        let studio = ProfileEntry {
+            name: "studio".to_string(),
+            label: "Studio".to_string(),
+            note: String::new(),
+            info: AuthInfo {
+                email: Some("mira@studio.example".to_string()),
+                plan: Some("Team".to_string()),
+                auth_mode: Some("chatgpt".to_string()),
+                account_id: Some("acc-studio".to_string()),
+                has_credentials: true,
+            },
+        };
+        let personal = ProfileEntry {
+            name: "personal".to_string(),
+            label: if screen == "08-recovery-3" {
+                "Personal projects".to_string()
+            } else if screen == "05-notes-delete-3" {
+                "Home".to_string()
+            } else {
+                "Personal".to_string()
+            },
+            note: "Side projects".to_string(),
+            info: AuthInfo {
+                email: Some(if screen == "08-recovery-3" {
+                    "mira.thompson@example.com".to_string()
+                } else {
+                    "mira@example.com".to_string()
+                }),
+                plan: Some("Plus".to_string()),
+                auth_mode: Some("chatgpt".to_string()),
+                account_id: Some("acc-personal".to_string()),
+                has_credentials: true,
+            },
+        };
+        let research = ProfileEntry {
+            name: "research".to_string(),
+            label: "Research".to_string(),
+            note: "Model experiments".to_string(),
+            info: AuthInfo {
+                email: Some("lab@example.org".to_string()),
+                plan: Some("Pro".to_string()),
+                auth_mode: Some("chatgpt".to_string()),
+                account_id: Some("acc-research".to_string()),
+                has_credentials: true,
+            },
+        };
+
+        let mut usage_map = HashMap::new();
+        usage_map.insert(
+            "studio".to_string(),
+            UsageSnapshot {
+                five_hour_remaining_pct: Some(14),
+                five_hour_resets_at: Some(now + 36 * 60 + 20),
+                weekly_remaining_pct: Some(62),
+                weekly_resets_at: Some(now + 3 * 86_400 + 8 * 3600 + 20),
+                reset_credits_available: Some(2),
+                banked_credits: Vec::new(),
+                credit_balance: Some("$12.50".to_string()),
+                fetched_at: now,
+                error: None,
+            },
+        );
+        usage_map.insert(
+            "personal".to_string(),
+            UsageSnapshot {
+                five_hour_remaining_pct: Some(86),
+                five_hour_resets_at: Some(now + 4 * 3600 + 12 * 60 + 20),
+                weekly_remaining_pct: if screen == "08-recovery-2" {
+                    None
+                } else {
+                    Some(73)
+                },
+                weekly_resets_at: if screen == "08-recovery-2" {
+                    None
+                } else {
+                    Some(now + 5 * 86_400 + 2 * 3600 + 20)
+                },
+                reset_credits_available: None,
+                banked_credits: Vec::new(),
+                credit_balance: None,
+                fetched_at: now,
+                error: None,
+            },
+        );
+        usage_map.insert(
+            "research".to_string(),
+            if screen == "08-recovery-2" {
+                UsageSnapshot {
+                    fetched_at: now,
+                    error: Some("network error".to_string()),
+                    ..Default::default()
+                }
+            } else if screen == "09-credits-3" {
+                UsageSnapshot {
+                    five_hour_remaining_pct: Some(0),
+                    five_hour_resets_at: Some(now),
+                    weekly_remaining_pct: Some(44),
+                    weekly_resets_at: Some(now + 86_400 + 6 * 3600 + 20),
+                    reset_credits_available: Some(0),
+                    banked_credits: Vec::new(),
+                    credit_balance: None,
+                    fetched_at: now,
+                    error: None,
+                }
+            } else {
+                UsageSnapshot {
+                    five_hour_remaining_pct: Some(64),
+                    five_hour_resets_at: Some(now + 2 * 3600 + 45 * 60 + 20),
+                    weekly_remaining_pct: Some(28),
+                    weekly_resets_at: Some(now + 86_400 + 6 * 3600 + 20),
+                    reset_credits_available: Some(1),
+                    banked_credits: Vec::new(),
+                    credit_balance: Some("$4.00".to_string()),
+                    fetched_at: now,
+                    error: None,
+                }
+            },
+        );
+
+        let mut sub_map = HashMap::new();
+        sub_map.insert(
+            "studio".to_string(),
+            SubscriptionInfo {
+                plan_type: "Team".to_string(),
+                is_active: true,
+                will_renew: Some(true),
+                is_delinquent: Some(screen == "08-recovery-2"),
+                active_until_label: Some("Jan 14".to_string()),
+            },
+        );
+        sub_map.insert(
+            "personal".to_string(),
+            SubscriptionInfo {
+                plan_type: "Plus".to_string(),
+                is_active: true,
+                will_renew: Some(true),
+                is_delinquent: Some(false),
+                active_until_label: Some("Jan 28".to_string()),
+            },
+        );
+        sub_map.insert(
+            "research".to_string(),
+            SubscriptionInfo {
+                plan_type: "Pro".to_string(),
+                is_active: screen != "09-credits-3",
+                will_renew: Some(false),
+                is_delinquent: Some(false),
+                active_until_label: Some(if screen == "09-credits-3" {
+                    "Dec 20".to_string()
+                } else {
+                    "Feb 6".to_string()
+                }),
+            },
+        );
+
+        let mut profiles = match screen {
+            "02-add-1" | "03-sign-in-1" => Vec::new(),
+            "04-manage-3" | "05-notes-delete-3" => vec![personal.clone(), studio.clone(), research.clone()],
+            _ => vec![studio.clone(), personal.clone(), research.clone()],
+        };
+        let mut labels = BTreeMap::new();
+        let mut notes = BTreeMap::new();
+        let mut order = Vec::new();
+        for p in &profiles {
+            labels.insert(p.name.clone(), p.label.clone());
+            if !p.note.is_empty() {
+                notes.insert(p.name.clone(), p.note.clone());
+            }
+            order.push(p.name.clone());
+        }
+
+        let mut mode = UiMode::Normal;
+        let mut renaming = None;
+        let mut confirm_delete = None;
+        let mut footer_banner = None;
+        let mut preview_switching_target = None;
+        let mut preview_focus_switch = None;
+        let mut codex_desktop_running = true;
+        let mut codex_running = true;
+        let mut live_info = studio.info.clone();
+
+        match screen {
+            "01-switch-2" => {
+                preview_switching_target = Some("personal".to_string());
+            }
+            "02-add-1" => {
+                live_info = studio.info.clone();
+            }
+            "02-add-2" => {
+                mode = UiMode::AddAccount {
+                    name_input: "lab".to_string(),
+                    label_input: "Research".to_string(),
+                    note_input: "Model experiments".to_string(),
+                    browser_login_active: false,
+                    login_error: None,
+                };
+            }
+            "02-add-3" => {
+                mode = UiMode::AddAccount {
+                    name_input: "lab".to_string(),
+                    label_input: "Research".to_string(),
+                    note_input: "Model experiments".to_string(),
+                    browser_login_active: true,
+                    login_error: None,
+                };
+            }
+            "03-sign-in-1" => {
+                live_info = AuthInfo::default();
+            }
+            "03-sign-in-2" => {
+                mode = UiMode::AddAccount {
+                    name_input: "lab".to_string(),
+                    label_input: "Research".to_string(),
+                    note_input: "Model experiments".to_string(),
+                    browser_login_active: false,
+                    login_error: Some(
+                        "Browser sign-in timed out after five minutes. Your entries are still here."
+                            .to_string(),
+                    ),
+                };
+            }
+            "04-manage-1" => {
+                mode = UiMode::Manage;
+            }
+            "04-manage-3" => {
+                mode = UiMode::Manage;
+                renaming = Some(("personal".to_string(), "Home".to_string()));
+            }
+            "05-notes-delete-3" => {
+                mode = UiMode::Manage;
+                confirm_delete = Some("personal".to_string());
+            }
+            "06-settings-1" => {
+                mode = UiMode::Settings;
+            }
+            "08-recovery-3" => {
+                profiles.truncate(2);
+                preview_focus_switch = Some("personal".to_string());
+                footer_banner = Some(FooterBanner::RelaunchFailed {
+                    title: "Codex couldn\u{2019}t reopen".to_string(),
+                    detail: "Open Codex and check the login before retrying.".to_string(),
+                });
+            }
+            "09-credits-3" => {
+                codex_desktop_running = false;
+                codex_running = true;
+            }
+            _ => {}
+        }
+
+        Self {
+            paths,
+            settings: AppSettings::default(),
+            profiles,
+            active_profile: if matches!(screen, "02-add-1" | "03-sign-in-1") {
+                None
+            } else {
+                Some("studio".to_string())
+            },
+            labels,
+            notes,
+            order,
+            usage_map,
+            sub_map,
+            refreshing: false,
+            last_usage_poll: Instant::now(),
+            live_info,
+            codex_running,
+            codex_desktop_running,
+            last_poll: Instant::now(),
+            mode,
+            renaming,
+            editing_note: None,
+            confirm_delete,
+            footer_banner,
+            preview_mode: true,
+            preview_switching_target,
+            preview_focus_switch,
+            capture_path: capture,
+            capture_frames: 0,
+            worker_tx,
+            worker_rx,
+            login_cancel: None,
+            alerted_windows: HashSet::new(),
+            attempted_credits: HashSet::new(),
+            #[cfg(windows)]
+            pending: None,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            tray_rx: None,
+        }
+    }
+
+    fn has_label_email_collision(&self, profile: &ProfileEntry) -> bool {
+        self.profiles.iter().any(|other| {
+            other.name != profile.name
+                && other.label.eq_ignore_ascii_case(&profile.label)
+                && other.info.email.as_deref() == profile.info.email.as_deref()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// V2 UI Rendering
+// ---------------------------------------------------------------------------
+
 impl eframe::App for CodexSwitchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(windows)]
-        {
-            self.drain_worker_events();
-            let mut tray_events = Vec::new();
-            if let Some(rx) = &self.tray_rx {
-                while let Ok(ev) = rx.try_recv() {
-                    tray_events.push(ev);
-                }
-            }
-            for ev in tray_events {
-                match ev {
-                    win32::TrayEvent::OpenWindow => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                    win32::TrayEvent::RefreshNow => {
-                        self.trigger_usage_refresh();
-                    }
-                    win32::TrayEvent::QuitApp => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // Handle automated screenshot capture for visual parity verification
+        if let Some(out_path) = self.capture_path.clone() {
+            let mut captured = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        let _ = v2::write_bmp_rgba(&out_path, image);
+                        captured = true;
                     }
                 }
+            });
+            if captured {
+                self.capture_path = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
             }
+            self.capture_frames += 1;
+            if self.capture_frames == 3 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::UserData::default(),
+                ));
+            }
+            ctx.request_repaint();
         }
 
-        #[cfg(windows)]
-        let is_pending = self.pending.is_some();
-        #[cfg(not(windows))]
-        let is_pending = false;
-
-        if is_pending || self.refreshing || self.login_cancel.is_some() {
+        if !self.preview_mode {
             #[cfg(windows)]
-            self.tick_pending();
-            ctx.request_repaint_after(Duration::from_millis(200));
-        } else {
-            if self.last_poll.elapsed() >= Duration::from_secs(2) {
-                self.poll_processes();
-            }
-            #[cfg(windows)]
-            if self.settings.auto_poll
-                && !self.profiles.is_empty()
-                && self.last_usage_poll.elapsed() >= Duration::from_secs(5 * 60)
             {
-                self.trigger_usage_refresh();
+                self.drain_worker_events();
+                let mut tray_events = Vec::new();
+                if let Some(rx) = &self.tray_rx {
+                    while let Ok(ev) = rx.try_recv() {
+                        tray_events.push(ev);
+                    }
+                }
+                for ev in tray_events {
+                    match ev {
+                        win32::TrayEvent::OpenWindow => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
+                        win32::TrayEvent::RefreshNow => {
+                            self.trigger_usage_refresh();
+                        }
+                        win32::TrayEvent::QuitApp => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
             }
-            ctx.request_repaint_after(Duration::from_secs(2));
         }
 
-        // Top bar
-        let (dot_color, proc_label) = if self.codex_desktop_running {
-            (theme::ACCENT, "Desktop")
-        } else if self.codex_running {
-            (theme::ACCENT, "CLI")
-        } else {
-            (theme::TEXT_MUTED, "Idle")
+        #[cfg(windows)]
+        let switching_target: Option<String> = match &self.pending {
+            Some(PendingAction::Switching { target, .. }) => Some(target.clone()),
+            _ => self.preview_switching_target.clone(),
         };
+        #[cfg(not(windows))]
+        let switching_target: Option<String> = self.preview_switching_target.clone();
+
+        let is_switching = switching_target.is_some();
+
+        if !self.preview_mode {
+            if is_switching || self.refreshing || self.login_cancel.is_some() {
+                #[cfg(windows)]
+                self.tick_pending();
+                ctx.request_repaint_after(Duration::from_millis(200));
+            } else {
+                if self.last_poll.elapsed() >= Duration::from_secs(2) {
+                    self.poll_processes();
+                }
+                #[cfg(windows)]
+                if self.settings.auto_poll
+                    && !self.profiles.is_empty()
+                    && self.last_usage_poll.elapsed() >= Duration::from_secs(5 * 60)
+                {
+                    self.trigger_usage_refresh();
+                }
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
+        }
+
+        let screen_rect = ctx.screen_rect();
+        let compact = screen_rect.width() <= 400.0 || screen_rect.height() <= 400.0;
+        let toolbar_h: f32 = if compact { 52.0 } else { 64.0 };
+        let is_relaunch_err = matches!(self.footer_banner, Some(FooterBanner::RelaunchFailed { .. }));
+        let footer_h: f32 = if is_relaunch_err { 72.0 } else { 52.0 };
+
         let in_add = matches!(self.mode, UiMode::AddAccount { .. });
         let in_settings = matches!(self.mode, UiMode::Settings);
-        let manage_active = matches!(self.mode, UiMode::Manage);
+        let in_manage = matches!(self.mode, UiMode::Manage);
         let has_profiles = !self.profiles.is_empty();
 
-        let mut clicked_refresh = false;
-        let mut clicked_settings = false;
+        // --- Fixed Toolbar ---
         let mut clicked_manage = false;
         let mut clicked_add = false;
+        let mut clicked_settings = false;
+        let mut clicked_back = false;
 
-        egui::TopBottomPanel::top("header")
-            .frame(theme::header_frame())
-            .show_separator_line(true)
+        egui::TopBottomPanel::top("v2_toolbar")
+            .exact_height(toolbar_h)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(v2::SHELL))
             .show(ctx, |ui| {
-                egui::Sides::new().show(
-                    ui,
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("codex-switch")
-                                    .size(14.5)
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.add_space(2.0);
-                            theme::paint_status_dot(ui, dot_color);
-                            ui.label(
-                                egui::RichText::new(proc_label)
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        });
-                    },
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if !in_add && !in_settings && has_profiles {
-                                if ui
-                                    .add_enabled(
-                                        !self.refreshing,
-                                        theme::ghost_button(
-                                            if self.refreshing { "Syncing…" } else { "Refresh" },
-                                            false,
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    clicked_refresh = true;
-                                }
-                                if ui
-                                    .add(theme::ghost_button(
-                                        if manage_active { "Done" } else { "Manage" },
-                                        manage_active,
-                                    ))
-                                    .clicked()
-                                {
-                                    clicked_manage = true;
-                                }
-                            }
-                            if !in_add {
-                                if ui
-                                    .add(theme::ghost_button(
-                                        if in_settings { "Back" } else { "Settings" },
-                                        in_settings,
-                                    ))
-                                    .clicked()
-                                {
-                                    clicked_settings = true;
-                                }
-                            }
-                            if !in_add && !in_settings {
-                                if ui
-                                    .add_enabled(!is_pending, theme::primary_button("+ Add"))
-                                    .clicked()
-                                {
-                                    clicked_add = true;
-                                }
-                            }
-                        });
-                    },
+                let rect = ui.max_rect();
+                let cy = rect.center().y;
+                // Mark at (20, cy - 12), size 24
+                let mark_rect = Rect::from_min_size(Pos2::new(rect.min.x + 20.0, cy - 12.0), Vec2::splat(24.0));
+                v2::paint_icon(ui.painter(), mark_rect, v2::Icon::Monogram, v2::ACCENT);
+
+                let heading = if in_add {
+                    "Add account"
+                } else if in_settings {
+                    "Settings"
+                } else if in_manage {
+                    "Manage"
+                } else {
+                    "Accounts"
+                };
+                let heading_size = if compact { 19.0 } else { 22.0 };
+                ui.painter().text(
+                    Pos2::new(rect.min.x + 53.0, cy - heading_size * 0.58),
+                    egui::Align2::LEFT_TOP,
+                    heading,
+                    v2::font_semibold(heading_size),
+                    v2::INK,
                 );
+
+                // Right-aligned controls (inset 20)
+                let right = rect.max.x - 20.0;
+                let btn_y = cy - 16.0;
+                if in_add || in_settings {
+                    let back_rect = Rect::from_min_size(Pos2::new(right - 64.0, btn_y), Vec2::new(64.0, 32.0));
+                    if v2::button_at(
+                        ui,
+                        back_rect,
+                        "tb_back",
+                        "Back",
+                        Some((v2::Icon::Back, 16.0)),
+                        v2::BtnStyle::Ghost,
+                        true,
+                        10,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        clicked_back = true;
+                    }
+                } else {
+                    let gear_rect = Rect::from_min_size(Pos2::new(right - 32.0, btn_y), Vec2::splat(32.0));
+                    if v2::icon_button_at(
+                        ui,
+                        gear_rect,
+                        "tb_settings",
+                        v2::Icon::Settings,
+                        20.0,
+                        true,
+                        false,
+                        10,
+                        "Settings",
+                    )
+                    .clicked()
+                    {
+                        clicked_settings = true;
+                    }
+                    if has_profiles {
+                        let add_rect = Rect::from_min_size(Pos2::new(right - 32.0 - 8.0 - 70.0, btn_y), Vec2::new(70.0, 32.0));
+                        if v2::button_at(
+                            ui,
+                            add_rect,
+                            "tb_add",
+                            "Add",
+                            Some((v2::Icon::Plus, 16.0)),
+                            v2::BtnStyle::Secondary,
+                            !is_switching,
+                            10,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            clicked_add = true;
+                        }
+                        let manage_rect = Rect::from_min_size(Pos2::new(add_rect.min.x - 8.0 - 68.0, btn_y), Vec2::new(68.0, 32.0));
+                        if v2::button_at(
+                            ui,
+                            manage_rect,
+                            "tb_manage",
+                            if in_manage { "Done" } else { "Manage" },
+                            None,
+                            if in_manage {
+                                v2::BtnStyle::GhostAccent
+                            } else {
+                                v2::BtnStyle::Ghost
+                            },
+                            !is_switching,
+                            10,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            clicked_manage = true;
+                        }
+                    }
+                }
             });
 
-        if clicked_refresh {
-            #[cfg(windows)]
-            self.trigger_usage_refresh();
+        if clicked_back {
+            if let Some(c) = self.login_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            self.mode = UiMode::Normal;
+            self.footer_banner = None;
         } else if clicked_settings {
             self.renaming = None;
             self.editing_note = None;
             self.confirm_delete = None;
-            self.mode = if in_settings {
-                UiMode::Normal
-            } else {
-                UiMode::Settings
-            };
+            self.mode = UiMode::Settings;
         } else if clicked_manage {
             self.renaming = None;
             self.editing_note = None;
             self.confirm_delete = None;
-            self.mode = if manage_active {
+            self.footer_banner = None;
+            self.mode = if in_manage {
                 UiMode::Normal
             } else {
                 UiMode::Manage
@@ -3868,143 +4890,526 @@ impl eframe::App for CodexSwitchApp {
             self.renaming = None;
             self.editing_note = None;
             self.confirm_delete = None;
-            self.live_info = self
-                .read_live_auth()
-                .ok()
-                .flatten()
-                .map(|b| parse_auth_snapshot(b.as_slice()))
-                .unwrap_or_default();
+            self.footer_banner = None;
+            if !self.preview_mode {
+                self.live_info = self
+                    .read_live_auth()
+                    .ok()
+                    .flatten()
+                    .map(|b| parse_auth_snapshot(b.as_slice()))
+                    .unwrap_or_default();
+            }
             self.mode = UiMode::AddAccount {
                 name_input: String::new(),
                 label_input: String::new(),
                 note_input: String::new(),
                 browser_login_active: false,
+                login_error: None,
             };
         }
 
-        // Bottom status bar
-        let (footer_text, footer_color) = if let Some((msg, is_err)) = &self.status_msg {
-            (
-                msg.clone(),
-                if *is_err {
-                    theme::DANGER
-                } else {
-                    theme::TEXT_SECONDARY
-                },
-            )
-        } else {
-            let count = self.profiles.len();
-            let noun = if count == 1 { "account" } else { "accounts" };
-            let state = if self.refreshing {
-                "refreshing usage…"
-            } else if self.live_info.has_credentials {
-                "ready"
-            } else {
-                "signed out"
-            };
-            (format!("{count} {noun} · {state}"), theme::TEXT_MUTED)
-        };
-        #[cfg(windows)]
-        let can_cancel_pending =
-            matches!(self.pending, Some(PendingAction::Switching { .. })) || self.login_cancel.is_some();
-        #[cfg(not(windows))]
-        let can_cancel_pending = false;
-        let mut clicked_cancel_pending = false;
+        // --- Fixed Footer ---
+        let mut clicked_refresh = false;
+        let mut clicked_cancel_switch = false;
+        let failed_usage_count = self
+            .profiles
+            .iter()
+            .filter(|p| self.usage_map.get(&p.name).and_then(|u| u.error.as_ref()).is_some())
+            .count();
 
-        egui::TopBottomPanel::bottom("footer")
-            .frame(theme::footer_frame())
-            .show_separator_line(true)
+        egui::TopBottomPanel::bottom("v2_footer")
+            .exact_height(footer_h)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(v2::SHELL))
             .show(ctx, |ui| {
-                egui::Sides::new().show(
-                    ui,
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(&footer_text)
-                                .size(11.5)
-                                .color(footer_color),
+                let rect = ui.max_rect();
+                let cy = rect.center().y;
+                let left = rect.min.x + 22.0;
+                let right = rect.max.x - 20.0;
+                let p = ui.painter();
+
+                // 1. Two-line relaunch failure (08-recovery-3)
+                if let Some(FooterBanner::RelaunchFailed { title, detail }) = &self.footer_banner {
+                    let y1 = rect.min.y + 15.5;
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, y1 + 2.0), Vec2::splat(16.0)),
+                        v2::Icon::Alert,
+                        v2::LOW,
+                    );
+                    p.text(
+                        Pos2::new(left + 24.0, y1),
+                        egui::Align2::LEFT_TOP,
+                        title,
+                        v2::font_semibold(14.0),
+                        v2::LOW,
+                    );
+                    p.text(
+                        Pos2::new(left, y1 + 23.0),
+                        egui::Align2::LEFT_TOP,
+                        detail,
+                        v2::font_regular(13.0),
+                        v2::BODY,
+                    );
+                    return;
+                }
+
+                // 2. Active switching busy state (01-switch-2)
+                if let Some(target_id) = &switching_target {
+                    let target_lbl = self.display_label(target_id);
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                        v2::Icon::Restart,
+                        v2::INK,
+                    );
+                    p.text(
+                        Pos2::new(left + 23.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("Closing Codex for {target_lbl}\u{2026}"),
+                        v2::font_regular(13.0),
+                        v2::INK,
+                    );
+                    let cancel_rect = Rect::from_min_size(Pos2::new(right - 76.0, cy - 16.0), Vec2::new(76.0, 32.0));
+                    if v2::button_at(
+                        ui,
+                        cancel_rect,
+                        "ft_cancel",
+                        "Cancel",
+                        None,
+                        v2::BtnStyle::Secondary,
+                        true,
+                        10,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        clicked_cancel_switch = true;
+                    }
+                    return;
+                }
+
+                // 3. Settings footer
+                if in_settings {
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                        v2::Icon::Tick,
+                        v2::META,
+                    );
+                    p.text(
+                        Pos2::new(left + 23.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        "Changes save automatically",
+                        v2::font_regular(13.0),
+                        v2::META,
+                    );
+                    return;
+                }
+
+                // 4. Add account footer
+                if let UiMode::AddAccount {
+                    browser_login_active,
+                    ..
+                } = &self.mode
+                {
+                    if *browser_login_active {
+                        v2::paint_icon(
+                            p,
+                            Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                            v2::Icon::Time,
+                            v2::META,
                         );
-                    },
-                    |ui| {
-                        if can_cancel_pending
-                            && ui.add(theme::secondary_button("Cancel")).clicked()
+                        p.text(
+                            Pos2::new(left + 23.0, cy - 9.0),
+                            egui::Align2::LEFT_TOP,
+                            "Waiting for sign-in",
+                            v2::font_regular(13.0),
+                            v2::META,
+                        );
+                    } else if let Some(email) = &self.live_info.email {
+                        v2::paint_icon(
+                            p,
+                            Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                            v2::Icon::Desktop,
+                            v2::META,
+                        );
+                        p.text(
+                            Pos2::new(left + 23.0, cy - 9.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("Current login     {email}"),
+                            v2::font_regular(13.0),
+                            v2::META,
+                        );
+                    } else {
+                        v2::paint_icon(
+                            p,
+                            Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                            v2::Icon::Lock,
+                            v2::META,
+                        );
+                        p.text(
+                            Pos2::new(left + 23.0, cy - 9.0),
+                            egui::Align2::LEFT_TOP,
+                            "Logins are saved in Windows Credential Manager",
+                            v2::font_regular(13.0),
+                            v2::META,
+                        );
+                    }
+                    return;
+                }
+
+                // 5. Empty state footer
+                if !has_profiles {
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                        v2::Icon::Lock,
+                        v2::META,
+                    );
+                    p.text(
+                        Pos2::new(left + 23.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        "Logins are saved in Windows Credential Manager",
+                        v2::font_regular(13.0),
+                        v2::META,
+                    );
+                    return;
+                }
+
+                // 6. Manage mode footer
+                if in_manage {
+                    let (ic, text, col) = if self.renaming.is_some() {
+                        (v2::Icon::Pencil, "Enter saves the name. Esc cancels.".to_string(), v2::BODY)
+                    } else if self.editing_note.is_some() {
+                        (v2::Icon::Pencil, "Enter saves the note. Esc cancels.".to_string(), v2::BODY)
+                    } else if self.confirm_delete.is_some() {
+                        (v2::Icon::Trash, "Your OpenAI account stays open".to_string(), v2::BODY)
+                    } else if let Some(FooterBanner::Success(msg)) = &self.footer_banner {
+                        (v2::Icon::Tick, msg.clone(), v2::ACCENT)
+                    } else {
+                        (v2::Icon::Up, "Use the arrows to set the order".to_string(), v2::BODY)
+                    };
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                        ic,
+                        col,
+                    );
+                    p.text(
+                        Pos2::new(left + 23.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        text,
+                        v2::font_regular(13.0),
+                        col,
+                    );
+                    let ref_rect = Rect::from_min_size(Pos2::new(right - 32.0, cy - 16.0), Vec2::splat(32.0));
+                    if v2::icon_button_at(
+                        ui,
+                        ref_rect,
+                        "ft_refresh_icon",
+                        v2::Icon::Refresh,
+                        18.0,
+                        !self.refreshing,
+                        false,
+                        8,
+                        "Refresh usage",
+                    )
+                    .clicked()
+                    {
+                        clicked_refresh = true;
+                    }
+                    return;
+                }
+
+                // 7. Normal Accounts footer (banner / error / failed-refresh / process+refresh)
+                if let Some(banner) = &self.footer_banner {
+                    let (ic, msg, col, show_btn) = match banner {
+                        FooterBanner::Success(m) => (v2::Icon::Tick, m.as_str(), v2::ACCENT, false),
+                        FooterBanner::Info(m) => (v2::Icon::Desktop, m.as_str(), v2::BODY, false),
+                        FooterBanner::Error(m) => (v2::Icon::Alert, m.as_str(), v2::LOW, true),
+                        FooterBanner::RelaunchFailed { .. } => unreachable!(),
+                    };
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                        ic,
+                        col,
+                    );
+                    p.text(
+                        Pos2::new(left + 23.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        msg,
+                        v2::font_regular(13.0),
+                        col,
+                    );
+                    if show_btn {
+                        let ref_btn = Rect::from_min_size(Pos2::new(right - 76.0, cy - 16.0), Vec2::new(76.0, 32.0));
+                        if v2::button_at(
+                            ui,
+                            ref_btn,
+                            "ft_refresh_btn",
+                            "Refresh",
+                            None,
+                            v2::BtnStyle::Secondary,
+                            !self.refreshing,
+                            10,
+                            false,
+                        )
+                        .clicked()
                         {
-                            clicked_cancel_pending = true;
+                            clicked_refresh = true;
                         }
+                    } else {
+                        let ref_rect = Rect::from_min_size(Pos2::new(right - 32.0, cy - 16.0), Vec2::splat(32.0));
+                        if v2::icon_button_at(
+                            ui,
+                            ref_rect,
+                            "ft_refresh_done",
+                            v2::Icon::Refresh,
+                            18.0,
+                            !self.refreshing,
+                            false,
+                            8,
+                            "Refresh usage",
+                        )
+                        .clicked()
+                        {
+                            clicked_refresh = true;
+                        }
+                    }
+                    return;
+                }
+
+                if failed_usage_count > 0 && !self.refreshing {
+                    let msg = if failed_usage_count == 1 {
+                        "One account needs a refresh".to_string()
+                    } else {
+                        format!("{failed_usage_count} accounts need a refresh")
+                    };
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                        v2::Icon::Alert,
+                        v2::WARN,
+                    );
+                    p.text(
+                        Pos2::new(left + 23.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        msg,
+                        v2::font_regular(13.0),
+                        v2::WARN,
+                    );
+                    let ref_btn = Rect::from_min_size(Pos2::new(right - 76.0, cy - 16.0), Vec2::new(76.0, 32.0));
+                    if v2::button_at(
+                        ui,
+                        ref_btn,
+                        "ft_refresh_warn",
+                        "Refresh",
+                        None,
+                        v2::BtnStyle::Secondary,
+                        true,
+                        10,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        clicked_refresh = true;
+                    }
+                    return;
+                }
+
+                // Default process + refresh footer (accounts-dark, 09-credits-3)
+                let (proc_ic, proc_name) = if self.codex_desktop_running {
+                    (v2::Icon::Desktop, "Desktop")
+                } else if self.codex_running {
+                    (v2::Icon::Terminal, "CLI")
+                } else {
+                    (v2::Icon::Desktop, "Idle")
+                };
+                let x0 = rect.min.x + 20.0;
+                v2::paint_icon(
+                    p,
+                    Rect::from_min_size(Pos2::new(x0, cy - 8.0), Vec2::splat(16.0)),
+                    proc_ic,
+                    v2::META,
+                );
+                let g_proc = p.layout_no_wrap(proc_name.to_string(), v2::font_semibold(13.0), v2::BODY);
+                let pw = g_proc.size().x;
+                p.galley(Pos2::new(x0 + 24.0, cy - 9.0), g_proc, v2::BODY);
+                if self.codex_desktop_running || self.codex_running {
+                    let dot_x = x0 + 24.0 + pw + 8.0;
+                    p.text(
+                        Pos2::new(dot_x, cy - 8.0),
+                        egui::Align2::LEFT_TOP,
+                        "\u{00B7}",
+                        v2::font_regular(12.0),
+                        v2::META,
+                    );
+                    let hint = if self.codex_desktop_running || self.codex_running {
+                        "Switching restarts Codex"
+                    } else {
+                        ""
+                    };
+                    p.text(
+                        Pos2::new(dot_x + 11.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        hint,
+                        v2::font_regular(13.0),
+                        v2::BODY,
+                    );
+                }
+
+                let ref_label = if self.refreshing { "Refreshing\u{2026}" } else { "Refresh" };
+                let g_ref = p.layout_no_wrap(ref_label.to_string(), v2::font_semibold(13.0), v2::BODY);
+                let hit = Rect::from_min_size(
+                    Pos2::new(right - 32.0 - g_ref.size().x - 6.0, cy - 16.0),
+                    Vec2::new(g_ref.size().x + 38.0, 32.0),
+                );
+                let resp = ui.interact(
+                    hit,
+                    ui.make_persistent_id("ft_refresh_combo"),
+                    if self.refreshing {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click()
                     },
                 );
+                if !self.refreshing && resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let rcol = if resp.hovered() && !self.refreshing {
+                    v2::INK
+                } else {
+                    v2::BODY
+                };
+                p.text(
+                    Pos2::new(right - 32.0 - 4.0, cy - 9.0),
+                    egui::Align2::RIGHT_TOP,
+                    ref_label,
+                    v2::font_semibold(13.0),
+                    rcol,
+                );
+                v2::paint_icon(
+                    p,
+                    Rect::from_min_size(Pos2::new(right - 25.0, cy - 9.0), Vec2::splat(18.0)),
+                    v2::Icon::Refresh,
+                    rcol,
+                );
+                if resp.clicked() {
+                    clicked_refresh = true;
+                }
             });
 
-        #[cfg(windows)]
-        if clicked_cancel_pending {
-            self.pending = None;
-            if let Some(c) = self.login_cancel.take() {
-                c.store(true, Ordering::Relaxed);
-            }
-            if let UiMode::AddAccount {
-                ref mut browser_login_active,
-                ..
-            } = self.mode
+        if clicked_refresh && !self.preview_mode {
+            self.footer_banner = None;
+            #[cfg(windows)]
+            self.trigger_usage_refresh();
+        }
+        if clicked_cancel_switch {
+            #[cfg(windows)]
             {
-                *browser_login_active = false;
+                self.pending = None;
             }
-            self.set_status("Cancelled", false);
+            self.preview_switching_target = None;
+            self.footer_banner = Some(FooterBanner::Info("Switch cancelled".to_string()));
         }
 
-        // Main panel
+        // --- Central Body ---
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_CANVAS)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .fill(v2::SHELL)
+                    .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                // --- Settings View ---
-                if matches!(self.mode, UiMode::Settings) {
+                // 1. Settings Screen (06-settings.png)
+                if in_settings {
                     let mut changed = false;
-                    egui::Frame::new()
-                        .fill(theme::BG_SURFACE)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(16.0)
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                egui::RichText::new("Settings")
-                                    .size(14.0)
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.add_space(10.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let w = ui.available_width();
+                            // Card 1: Usage (height 183)
+                            let (c1, _) = ui.allocate_exact_size(Vec2::new(w, 183.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(c1, CornerRadius::same(15), v2::SHEET);
 
-                            if ui
-                                .checkbox(
-                                    &mut self.settings.auto_poll,
-                                    "Auto-refresh usage every 5 minutes",
-                                )
-                                .changed()
-                            {
+                            // Row 1: Refresh usage automatically
+                            p.text(
+                                Pos2::new(c1.min.x + 16.0, c1.min.y + 18.0),
+                                egui::Align2::LEFT_TOP,
+                                "Refresh usage automatically",
+                                v2::font_semibold(15.0),
+                                v2::INK,
+                            );
+                            p.text(
+                                Pos2::new(c1.min.x + 16.0, c1.min.y + 42.0),
+                                egui::Align2::LEFT_TOP,
+                                "Check all saved accounts every five minutes.",
+                                v2::font_regular(13.0),
+                                v2::BODY,
+                            );
+                            let t1 = Rect::from_min_size(Pos2::new(c1.max.x - 60.0, c1.min.y + 26.0), Vec2::new(44.0, 26.0));
+                            if v2::toggle_switch(ui, t1, "set_auto_poll", &mut self.settings.auto_poll) {
                                 changed = true;
                             }
-                            ui.add_space(6.0);
-                            if ui
-                                .checkbox(
-                                    &mut self.settings.auto_reset,
-                                    "Auto-consume expiring reset credits (within 10m)",
-                                )
-                                .changed()
-                            {
+
+                            // Divider
+                            let p = ui.painter();
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(c1.min.x + 16.0, c1.min.y + 78.0), Vec2::new(w - 32.0, 1.0)),
+                                CornerRadius::ZERO,
+                                v2::LINE,
+                            );
+
+                            // Row 2: Use expiring reset credits
+                            p.text(
+                                Pos2::new(c1.min.x + 16.0, c1.min.y + 101.0),
+                                egui::Align2::LEFT_TOP,
+                                "Use expiring reset credits",
+                                v2::font_semibold(15.0),
+                                v2::INK,
+                            );
+                            let desc2 = p.layout(
+                                "On refresh, use available reset credits that expire within 10 minutes on any saved account.".to_string(),
+                                v2::font_regular(13.0),
+                                v2::BODY,
+                                (w - 92.0).max(160.0),
+                            );
+                            p.galley(Pos2::new(c1.min.x + 16.0, c1.min.y + 125.0), desc2, v2::BODY);
+                            let t2 = Rect::from_min_size(Pos2::new(c1.max.x - 60.0, c1.min.y + 118.0), Vec2::new(44.0, 26.0));
+                            if v2::toggle_switch(ui, t2, "set_auto_reset", &mut self.settings.auto_reset) {
                                 changed = true;
                             }
-                            ui.add_space(6.0);
-                            if ui
-                                .checkbox(
-                                    &mut self.settings.tray_enabled,
-                                    "Show system tray icon",
-                                )
-                                .changed()
-                            {
+
+                            ui.add_space(16.0);
+
+                            // Card 2: Tray and notifications (height 245)
+                            let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 245.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(c2, CornerRadius::same(15), v2::SHEET);
+
+                            p.text(
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 19.0),
+                                egui::Align2::LEFT_TOP,
+                                "Show system tray icon",
+                                v2::font_semibold(15.0),
+                                v2::INK,
+                            );
+                            let desc3 = p.layout(
+                                "Open the switcher or refresh usage from the Windows system tray.".to_string(),
+                                v2::font_regular(13.0),
+                                v2::BODY,
+                                (w - 92.0).max(160.0),
+                            );
+                            p.galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 43.0), desc3, v2::BODY);
+                            let t3 = Rect::from_min_size(Pos2::new(c2.max.x - 60.0, c2.min.y + 36.0), Vec2::new(44.0, 26.0));
+                            if v2::toggle_switch(ui, t3, "set_tray", &mut self.settings.tray_enabled) {
                                 changed = true;
                                 #[cfg(windows)]
-                                {
+                                if !self.preview_mode {
                                     if self.settings.tray_enabled && self.tray.is_none() {
                                         let (tx, rx) = mpsc::channel();
                                         self.tray = win32::TrayController::start(tx);
@@ -4016,259 +5421,382 @@ impl eframe::App for CodexSwitchApp {
                                     }
                                 }
                             }
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Low-quota alert:")
-                                        .size(12.0)
-                                        .color(theme::TEXT_SECONDARY),
+
+                            // Divider
+                            let p = ui.painter();
+                            p.rect_filled(
+                                Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 98.0), Vec2::new(w - 32.0, 1.0)),
+                                CornerRadius::ZERO,
+                                v2::LINE,
+                            );
+
+                            // Low-quota alert segmented control
+                            p.text(
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 115.0),
+                                egui::Align2::LEFT_TOP,
+                                "Low-quota alert",
+                                v2::font_semibold(15.0),
+                                v2::INK,
+                            );
+                            let seg_outer = Rect::from_min_size(
+                                Pos2::new(c2.min.x + 16.0, c2.min.y + 146.0),
+                                Vec2::new(w - 32.0, 36.0),
+                            );
+                            p.rect_filled(seg_outer, CornerRadius::same(10), v2::FIELD);
+                            let seg_w = (seg_outer.width() - 18.0) / 4.0;
+                            let tray_on = self.settings.tray_enabled;
+                            for (i, (val, lbl)) in [(0u8, "Off"), (10, "10%"), (20, "20%"), (30, "30%")].iter().enumerate() {
+                                let sr = Rect::from_min_size(
+                                    Pos2::new(seg_outer.min.x + 3.0 + i as f32 * (seg_w + 4.0), seg_outer.min.y + 3.0),
+                                    Vec2::new(seg_w, 30.0),
                                 );
-                                for (val, lbl) in
-                                    [(0u8, "Off"), (10, "10%"), (20, "20%"), (30, "30%")]
-                                {
-                                    if ui
-                                        .add(theme::ghost_button(
-                                            lbl,
-                                            self.settings.low_alert_pct == val,
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.settings.low_alert_pct = val;
-                                        changed = true;
-                                    }
+                                let sel = self.settings.low_alert_pct == *val;
+                                let resp = ui.interact(
+                                    sr,
+                                    ui.make_persistent_id(("seg_alert", val)),
+                                    if tray_on { egui::Sense::click() } else { egui::Sense::hover() },
+                                );
+                                if tray_on && resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                            });
+                                if resp.clicked() {
+                                    self.settings.low_alert_pct = *val;
+                                    changed = true;
+                                }
+                                if sel {
+                                    let bg = if tray_on { v2::HOVER } else { v2::DISABLED };
+                                    ui.painter().rect_filled(sr, CornerRadius::same(8), bg);
+                                }
+                                let tc = if !tray_on {
+                                    v2::META
+                                } else if sel {
+                                    v2::INK
+                                } else {
+                                    v2::BODY
+                                };
+                                let f = if sel { v2::font_semibold(14.0) } else { v2::font_regular(14.0) };
+                                let g = ui.painter().layout_no_wrap(lbl.to_string(), f, tc);
+                                ui.painter().galley(
+                                    Pos2::new(sr.center().x - g.size().x / 2.0, sr.center().y - g.size().y / 2.0 - 0.5),
+                                    g,
+                                    tc,
+                                );
+                            }
+
+                            let alert_help = if tray_on {
+                                "Notify me when either limit on the active account reaches this percentage or less."
+                            } else {
+                                "Turn the tray icon on to receive alerts. Your chosen threshold is saved."
+                            };
+                            let desc4 = ui.painter().layout(
+                                alert_help.to_string(),
+                                v2::font_regular(13.0),
+                                v2::BODY,
+                                w - 32.0,
+                            );
+                            ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 193.0), desc4, v2::BODY);
                         });
-                    if changed {
+                    if changed && !self.preview_mode {
                         self.settings.save(&self.paths.settings_file);
                     }
                     return;
                 }
 
-                // --- Add Account View ---
-                if let UiMode::AddAccount {
-                    mut name_input,
-                    mut label_input,
-                    mut note_input,
-                    mut browser_login_active,
-                } = std::mem::replace(&mut self.mode, UiMode::Normal)
-                {
-                    let mut stay_in_add = true;
-                    let mut start_browser = false;
-                    let mut save_live = false;
+                // 2. Add Account Form (02-add-2, 02-add-3, 03-sign-in-2)
+                if matches!(self.mode, UiMode::AddAccount { .. }) {
+                    if let UiMode::AddAccount {
+                        mut name_input,
+                        mut label_input,
+                        mut note_input,
+                        mut browser_login_active,
+                        mut login_error,
+                    } = std::mem::replace(&mut self.mode, UiMode::Normal)
+                    {
+                        let mut stay_in_add = true;
+                        let mut start_browser = false;
+                        let mut cancel_browser = false;
+                        let mut save_live = false;
 
-                    egui::Frame::new()
-                        .fill(theme::BG_SURFACE)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(16.0)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::Sides::new().show(
-                                ui,
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("Add account")
-                                            .size(14.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                },
-                                |ui| {
-                                    if ui.add(theme::ghost_button("Back", false)).clicked() {
-                                        if let Some(c) = self.login_cancel.take() {
-                                            c.store(true, Ordering::Relaxed);
-                                        }
-                                        stay_in_add = false;
-                                    }
-                                },
-                            );
-                            ui.add_space(10.0);
+                        egui::Frame::new()
+                            .fill(v2::SHEET)
+                            .corner_radius(CornerRadius::same(15))
+                            .inner_margin(egui::Margin::symmetric(20, 18))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let field_w = ui.available_width();
 
-                            egui::Grid::new("add_account_grid")
-                                .num_columns(2)
-                                .spacing([12.0, 8.0])
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("Profile ID")
-                                            .size(12.0)
-                                            .color(theme::TEXT_SECONDARY),
+                                let draw_field = |ui: &mut egui::Ui, lbl: &str, val: &mut String, enabled: bool| {
+                                    ui.label(v2::rt_semi(lbl, 14.0, v2::BODY));
+                                    ui.add_space(6.0);
+                                    ui.add_enabled(
+                                        enabled,
+                                        egui::TextEdit::singleline(val)
+                                            .font(v2::font_regular(14.0))
+                                            .margin(egui::Margin::symmetric(12, 9))
+                                            .desired_width(field_w),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut name_input)
-                                            .hint_text("auto from email")
-                                            .margin(egui::Margin::symmetric(10, 6))
-                                            .desired_width(230.0),
-                                    );
-                                    ui.end_row();
+                                    ui.add_space(14.0);
+                                };
 
-                                    ui.label(
-                                        egui::RichText::new("Label")
-                                            .size(12.0)
-                                            .color(theme::TEXT_SECONDARY),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut label_input)
-                                            .hint_text("Optional display name")
-                                            .margin(egui::Margin::symmetric(10, 6))
-                                            .desired_width(230.0),
-                                    );
-                                    ui.end_row();
+                                draw_field(ui, "Profile ID (optional)", &mut name_input, !browser_login_active);
+                                draw_field(ui, "Display name (optional)", &mut label_input, !browser_login_active);
+                                draw_field(ui, "Note (optional)", &mut note_input, !browser_login_active);
 
-                                    ui.label(
-                                        egui::RichText::new("Note")
-                                            .size(12.0)
-                                            .color(theme::TEXT_SECONDARY),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut note_input)
-                                            .hint_text("Optional note (e.g. work, team)")
-                                            .margin(egui::Margin::symmetric(10, 6))
-                                            .desired_width(230.0),
-                                    );
-                                    ui.end_row();
-                                });
+                                ui.add_space(12.0);
+                                if let Some(err) = &login_error {
+                                    ui.label(v2::rt_reg(err, 14.0, v2::LOW));
+                                } else if browser_login_active {
+                                    ui.label(v2::rt_reg(
+                                        "Complete sign-in in your browser. Codex stays open and the new login saves automatically.",
+                                        14.0,
+                                        v2::BODY,
+                                    ));
+                                } else {
+                                    ui.label(v2::rt_reg(
+                                        "Browser sign-in keeps Codex open. Reusing a profile ID replaces its saved login.",
+                                        14.0,
+                                        v2::BODY,
+                                    ));
+                                }
 
-                            ui.add_space(12.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !browser_login_active && !is_pending,
-                                        theme::primary_button(if browser_login_active {
-                                            "Waiting for browser…"
-                                        } else {
-                                            "Sign in via Browser"
-                                        }),
+                                ui.add_space(22.0);
+                                let (b1_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 40.0), egui::Sense::hover());
+                                if browser_login_active {
+                                    v2::button_at(
+                                        ui,
+                                        b1_rect,
+                                        "add_waiting",
+                                        "Waiting for browser\u{2026}",
+                                        Some((v2::Icon::Browser, 16.0)),
+                                        v2::BtnStyle::Secondary,
+                                        false,
+                                        10,
+                                        false,
+                                    );
+                                    ui.add_space(10.0);
+                                    let (b2_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 38.0), egui::Sense::hover());
+                                    if v2::button_at(
+                                        ui,
+                                        b2_rect,
+                                        "add_cancel_browser",
+                                        "Cancel sign-in",
+                                        None,
+                                        v2::BtnStyle::Secondary,
+                                        true,
+                                        10,
+                                        false,
                                     )
                                     .clicked()
-                                {
-                                    browser_login_active = true;
-                                    start_browser = true;
-                                }
-                                if self.live_info.has_credentials
-                                    && ui
-                                        .add_enabled(
-                                            !browser_login_active && !is_pending,
-                                            theme::secondary_button("Save current login"),
+                                    {
+                                        cancel_browser = true;
+                                    }
+                                } else {
+                                    let primary_lbl = if login_error.is_some() {
+                                        "Try browser again"
+                                    } else {
+                                        "Sign in with browser"
+                                    };
+                                    if v2::button_at(
+                                        ui,
+                                        b1_rect,
+                                        "add_browser",
+                                        primary_lbl,
+                                        Some((v2::Icon::Browser, 16.0)),
+                                        v2::BtnStyle::Primary,
+                                        !is_switching,
+                                        10,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        browser_login_active = true;
+                                        login_error = None;
+                                        start_browser = true;
+                                    }
+                                    if self.live_info.has_credentials {
+                                        ui.add_space(10.0);
+                                        let (b2_rect, _) = ui.allocate_exact_size(Vec2::new(field_w, 38.0), egui::Sense::hover());
+                                        if v2::button_at(
+                                            ui,
+                                            b2_rect,
+                                            "add_save_live",
+                                            "Save current login",
+                                            None,
+                                            v2::BtnStyle::Secondary,
+                                            !is_switching,
+                                            10,
+                                            false,
                                         )
                                         .clicked()
-                                {
-                                    save_live = true;
+                                        {
+                                            save_live = true;
+                                        }
+                                    }
                                 }
                             });
-                            ui.add_space(6.0);
-                            let hint = if browser_login_active {
-                                "Finish sign-in in your browser. Your active Codex window stays open."
-                            } else if let Some(email) = &self.live_info.email {
-                                email.as_str()
-                            } else {
-                                "Browser sign-in runs isolated without closing Codex."
-                            };
-                            ui.label(
-                                egui::RichText::new(hint)
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        });
 
-                    if start_browser {
-                        #[cfg(windows)]
-                        self.start_isolated_browser_login();
-                    }
-                    if save_live {
-                        #[cfg(windows)]
-                        self.save_current_login(&name_input, &label_input, &note_input);
-                        stay_in_add = false;
-                    }
-                    if stay_in_add {
-                        self.mode = UiMode::AddAccount {
-                            name_input,
-                            label_input,
-                            note_input,
-                            browser_login_active,
-                        };
+                        if start_browser && !self.preview_mode {
+                            #[cfg(windows)]
+                            self.start_isolated_browser_login();
+                        }
+                        if cancel_browser {
+                            if let Some(c) = self.login_cancel.take() {
+                                c.store(true, Ordering::Relaxed);
+                            }
+                            browser_login_active = false;
+                        }
+                        if save_live && !self.preview_mode {
+                            #[cfg(windows)]
+                            self.save_current_login(&name_input, &label_input, &note_input);
+                            stay_in_add = false;
+                        }
+                        if stay_in_add {
+                            self.mode = UiMode::AddAccount {
+                                name_input,
+                                label_input,
+                                note_input,
+                                browser_login_active,
+                                login_error,
+                            };
+                        }
                     }
                     return;
                 }
 
-                // --- Empty State ---
-                if self.profiles.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(56.0);
-                        theme::paint_empty_glyph(ui);
-                        ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new("No saved accounts")
-                                .size(15.0)
-                                .color(theme::TEXT_PRIMARY),
+                // 3. Empty States (02-add-1 with live login, 03-sign-in-1 without live login)
+                if !has_profiles {
+                    let avail = ui.available_size();
+                    let (sheet, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(sheet, CornerRadius::same(15), v2::SHEET);
+                    let cx = sheet.center().x;
+
+                    if self.live_info.has_credentials {
+                        let y0 = sheet.min.y + 106.5;
+                        let avatar_id = self
+                            .live_info
+                            .email
+                            .as_deref()
+                            .and_then(|e| e.split('@').next())
+                            .unwrap_or("studio");
+                        let av_rect = Rect::from_min_size(Pos2::new(cx - 16.0, y0), Vec2::splat(32.0));
+                        v2::paint_avatar(p, av_rect, avatar_id, v2::ACCENT);
+
+                        p.text(
+                            Pos2::new(cx, y0 + 46.0),
+                            egui::Align2::CENTER_TOP,
+                            "Save this login?",
+                            v2::font_semibold(23.0),
+                            v2::INK,
                         );
-                        ui.add_space(4.0);
-                        if self.live_info.has_credentials {
-                            let who = self
-                                .live_info
-                                .email
-                                .as_deref()
-                                .unwrap_or("Current Codex login");
-                            ui.label(
-                                egui::RichText::new(format!("Live login: {who}"))
-                                    .size(12.5)
-                                    .color(theme::ACCENT),
-                            );
-                            ui.add_space(16.0);
-                            if ui
-                                .add_enabled(
-                                    !is_pending,
-                                    theme::primary_button("Save current account"),
-                                )
-                                .clicked()
-                            {
-                                #[cfg(windows)]
-                                self.save_current_login("", "", "");
-                            }
-                            ui.add_space(8.0);
-                            if ui
-                                .add_enabled(
-                                    !is_pending,
-                                    theme::secondary_button("Sign in via Browser"),
-                                )
-                                .clicked()
-                            {
-                                self.mode = UiMode::AddAccount {
-                                    name_input: String::new(),
-                                    label_input: String::new(),
-                                    note_input: String::new(),
-                                    browser_login_active: true,
-                                };
+                        let sub = match (&self.live_info.email, &self.live_info.plan) {
+                            (Some(e), Some(pl)) => format!("{e}   \u{00B7}   {pl}"),
+                            (Some(e), None) => e.clone(),
+                            (None, Some(pl)) => pl.clone(),
+                            (None, None) => "Detected Codex session".to_string(),
+                        };
+                        p.text(
+                            Pos2::new(cx, y0 + 90.0),
+                            egui::Align2::CENTER_TOP,
+                            sub,
+                            v2::font_regular(15.0),
+                            v2::BODY,
+                        );
+
+                        let b1 = Rect::from_min_size(Pos2::new(cx - 140.0, y0 + 141.0), Vec2::new(280.0, 40.0));
+                        if v2::button_at(
+                            ui,
+                            b1,
+                            "empty_save_current",
+                            "Save current account",
+                            None,
+                            v2::BtnStyle::Primary,
+                            !is_switching,
+                            10,
+                            false,
+                        )
+                        .clicked()
+                            && !self.preview_mode
+                        {
+                            #[cfg(windows)]
+                            self.save_current_login("", "", "");
+                        }
+                        let b2 = Rect::from_min_size(Pos2::new(cx - 140.0, y0 + 191.0), Vec2::new(280.0, 40.0));
+                        if v2::button_at(
+                            ui,
+                            b2,
+                            "empty_browser",
+                            "Sign in with browser",
+                            Some((v2::Icon::Browser, 16.0)),
+                            v2::BtnStyle::Secondary,
+                            !is_switching,
+                            10,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.mode = UiMode::AddAccount {
+                                name_input: String::new(),
+                                label_input: String::new(),
+                                note_input: String::new(),
+                                browser_login_active: true,
+                                login_error: None,
+                            };
+                            if !self.preview_mode {
                                 #[cfg(windows)]
                                 self.start_isolated_browser_login();
                             }
-                        } else {
-                            ui.label(
-                                egui::RichText::new("Sign in with a Codex account to get started")
-                                    .size(12.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            ui.add_space(16.0);
-                            if ui
-                                .add_enabled(!is_pending, theme::primary_button("Add account"))
-                                .clicked()
-                            {
-                                self.mode = UiMode::AddAccount {
-                                    name_input: String::new(),
-                                    label_input: String::new(),
-                                    note_input: String::new(),
-                                    browser_login_active: false,
-                                };
-                            }
                         }
-                    });
+                    } else {
+                        let y0 = sheet.min.y + 115.0;
+                        let m_rect = Rect::from_min_size(Pos2::new(cx - 22.0, y0), Vec2::splat(44.0));
+                        v2::paint_icon(p, m_rect, v2::Icon::Monogram, v2::ACCENT);
+
+                        p.text(
+                            Pos2::new(cx, y0 + 58.0),
+                            egui::Align2::CENTER_TOP,
+                            "Add your first account",
+                            v2::font_semibold(23.0),
+                            v2::INK,
+                        );
+                        let desc = p.layout(
+                            "Sign in through your browser to save a Codex account on this PC.".to_string(),
+                            v2::font_regular(15.0),
+                            v2::BODY,
+                            300.0,
+                        );
+                        p.galley(Pos2::new(cx - desc.size().x / 2.0, y0 + 102.0), desc, v2::BODY);
+
+                        let b1 = Rect::from_min_size(Pos2::new(cx - 140.0, y0 + 174.0), Vec2::new(280.0, 40.0));
+                        if v2::button_at(
+                            ui,
+                            b1,
+                            "empty_add_first",
+                            "Add account",
+                            Some((v2::Icon::Plus, 16.0)),
+                            v2::BtnStyle::Primary,
+                            !is_switching,
+                            10,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.mode = UiMode::AddAccount {
+                                name_input: String::new(),
+                                label_input: String::new(),
+                                note_input: String::new(),
+                                browser_login_active: false,
+                                login_error: None,
+                            };
+                        }
+                    }
                     return;
                 }
 
-                // --- Profile List ---
-                let manage_mode = matches!(self.mode, UiMode::Manage);
+                // 4. Account List & Manage Mode inside single rounded sheet
                 let now = now_unix_secs();
                 let profile_count = self.profiles.len();
-
                 let mut switch_target: Option<String> = None;
                 let mut delete_target: Option<String> = None;
                 let mut save_rename: Option<(String, String)> = None;
@@ -4281,324 +5809,482 @@ impl eframe::App for CodexSwitchApp {
                 let mut cancel_confirm_delete = false;
                 let mut move_action: Option<(String, isize)> = None;
 
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                egui::Frame::new()
+                    .fill(v2::SHEET)
+                    .corner_radius(CornerRadius::same(15))
                     .show(ui, |ui| {
-                        for (idx, profile) in self.profiles.iter().enumerate() {
-                            let is_active =
-                                self.active_profile.as_deref() == Some(profile.name.as_str());
-                            let is_confirming = self.confirm_delete.as_deref()
-                                == Some(profile.name.as_str());
-                            let (fill, stroke) = if is_active {
-                                (
-                                    theme::BG_ACTIVE,
-                                    egui::Stroke::new(1.0_f32, theme::BORDER_ACTIVE),
-                                )
-                            } else {
-                                (
-                                    theme::BG_SURFACE,
-                                    egui::Stroke::new(1.0_f32, theme::BORDER_HAIRLINE),
-                                )
-                            };
+                        ui.set_min_size(ui.available_size());
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let sheet_w = ui.available_width();
 
-                            egui::Frame::new()
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(egui::CornerRadius::same(10))
-                                .inner_margin(egui::Margin::symmetric(14, 11))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-
-                                    // Row 1: Label / Plan / Active + Right action buttons
-                                    egui::Sides::new().show(
-                                        ui,
-                                        |ui| {
-                                            let is_renaming = self
-                                                .renaming
-                                                .as_ref()
-                                                .map(|(n, _)| n == &profile.name)
-                                                .unwrap_or(false);
-                                            if is_renaming {
-                                                if let Some((_, ref mut buf)) = self.renaming {
-                                                    let resp = ui.add(
-                                                        egui::TextEdit::singleline(buf)
-                                                            .margin(egui::Margin::symmetric(8, 3))
-                                                            .desired_width(160.0),
-                                                    );
-                                                    resp.request_focus();
-                                                    if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                                    {
-                                                        save_rename = Some((
-                                                            profile.name.clone(),
-                                                            sanitize_label(buf),
-                                                        ));
-                                                    } else if ui
-                                                        .input(|i| i.key_pressed(egui::Key::Escape))
-                                                    {
-                                                        cancel_rename = true;
-                                                    }
-                                                }
-                                            } else {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    ui.label(
-                                                        egui::RichText::new(&profile.label)
-                                                            .size(13.5)
-                                                            .color(theme::TEXT_PRIMARY),
-                                                    );
-                                                    let plan_text = self
-                                                        .sub_map
-                                                        .get(&profile.name)
-                                                        .map(|s| s.plan_type.as_str())
-                                                        .or(profile.info.plan.as_deref());
-                                                    if let Some(plan) = plan_text {
-                                                        egui::Frame::new()
-                                                            .fill(theme::BG_BADGE)
-                                                            .corner_radius(
-                                                                egui::CornerRadius::same(4),
-                                                            )
-                                                            .inner_margin(egui::Margin::symmetric(
-                                                                6, 1,
-                                                            ))
-                                                            .show(ui, |ui| {
-                                                                ui.label(
-                                                                    egui::RichText::new(plan)
-                                                                        .size(10.5)
-                                                                        .color(
-                                                                            theme::TEXT_SECONDARY,
-                                                                        ),
-                                                                );
-                                                            });
-                                                    }
-                                                    if is_active {
-                                                        theme::paint_status_dot(ui, theme::ACCENT);
-                                                        ui.label(
-                                                            egui::RichText::new("Active")
-                                                                .size(11.0)
-                                                                .color(theme::ACCENT),
-                                                        );
-                                                    }
-                                                });
-                                            }
-                                        },
-                                        |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                if manage_mode {
-                                                    if is_confirming {
-                                                        if ui
-                                                            .add(theme::ghost_button(
-                                                                "Cancel", false,
-                                                            ))
-                                                            .clicked()
-                                                        {
-                                                            cancel_confirm_delete = true;
-                                                        }
-                                                        if ui
-                                                            .add(theme::danger_button("Confirm"))
-                                                            .clicked()
-                                                        {
-                                                            delete_target =
-                                                                Some(profile.name.clone());
-                                                        }
-                                                    } else {
-                                                        if ui
-                                                            .add_enabled(
-                                                                idx > 0,
-                                                                theme::ghost_button("↑", false),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            move_action =
-                                                                Some((profile.name.clone(), -1));
-                                                        }
-                                                        if ui
-                                                            .add_enabled(
-                                                                idx + 1 < profile_count,
-                                                                theme::ghost_button("↓", false),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            move_action =
-                                                                Some((profile.name.clone(), 1));
-                                                        }
-                                                        if ui
-                                                            .add(theme::ghost_button("Note", false))
-                                                            .clicked()
-                                                        {
-                                                            start_note = Some((
-                                                                profile.name.clone(),
-                                                                profile.note.clone(),
-                                                            ));
-                                                        }
-                                                        if ui
-                                                            .add(theme::ghost_button(
-                                                                "Rename", false,
-                                                            ))
-                                                            .clicked()
-                                                        {
-                                                            start_rename = Some((
-                                                                profile.name.clone(),
-                                                                profile.label.clone(),
-                                                            ));
-                                                        }
-                                                        if ui
-                                                            .add(theme::danger_button("Delete"))
-                                                            .clicked()
-                                                        {
-                                                            start_confirm_delete =
-                                                                Some(profile.name.clone());
-                                                        }
-                                                    }
-                                                } else if !is_active {
-                                                    if ui
-                                                        .add_enabled(
-                                                            !is_pending,
-                                                            theme::secondary_button("Switch"),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        switch_target = Some(profile.name.clone());
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    );
-
-                                    // Row 2: Email + Subscription date + Credits/Resets
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let email_str = profile
-                                            .info
-                                            .email
-                                            .as_deref()
-                                            .unwrap_or(&profile.name);
-                                        ui.label(
-                                            egui::RichText::new(email_str)
-                                                .size(11.5)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                        if let Some(sub) = self.sub_map.get(&profile.name) {
-                                            if let Some((badge, warn)) = sub.summary_badge() {
-                                                ui.label(
-                                                    egui::RichText::new("·")
-                                                        .size(11.5)
-                                                        .color(theme::TEXT_MUTED),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(badge)
-                                                        .size(11.5)
-                                                        .color(if warn {
-                                                            theme::DANGER
-                                                        } else {
-                                                            theme::TEXT_SECONDARY
-                                                        }),
-                                                );
-                                            }
-                                        }
-                                        if let Some(u) = self.usage_map.get(&profile.name) {
-                                            if let Some(rc) = u.reset_credits_available {
-                                                if rc > 0 {
-                                                    ui.label(
-                                                        egui::RichText::new("·")
-                                                            .size(11.5)
-                                                            .color(theme::TEXT_MUTED),
-                                                    );
-                                                    let noun =
-                                                        if rc == 1 { "reset" } else { "resets" };
-                                                    ui.label(
-                                                        egui::RichText::new(format!("{rc} {noun}"))
-                                                            .size(11.5)
-                                                            .color(theme::ACCENT),
-                                                    );
-                                                }
-                                            }
-                                            if let Some(bal) = &u.credit_balance {
-                                                ui.label(
-                                                    egui::RichText::new("·")
-                                                        .size(11.5)
-                                                        .color(theme::TEXT_MUTED),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(bal)
-                                                        .size(11.5)
-                                                        .color(theme::TEXT_SECONDARY),
-                                                );
-                                            }
-                                        }
-                                    });
-
-                                    // Optional Note / Inline Note Editor
+                                for (idx, profile) in self.profiles.iter().enumerate() {
+                                    let is_active =
+                                        self.active_profile.as_deref() == Some(profile.name.as_str());
+                                    let is_waiting =
+                                        switching_target.as_deref() == Some(profile.name.as_str());
+                                    let is_renaming = self
+                                        .renaming
+                                        .as_ref()
+                                        .map(|(n, _)| n == &profile.name)
+                                        .unwrap_or(false);
                                     let is_editing_note = self
                                         .editing_note
                                         .as_ref()
                                         .map(|(n, _)| n == &profile.name)
                                         .unwrap_or(false);
-                                    if is_editing_note {
-                                        if let Some((_, ref mut buf)) = self.editing_note {
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(buf)
-                                                    .hint_text("Add note (Enter to save)")
-                                                    .margin(egui::Margin::symmetric(8, 3))
-                                                    .desired_width(ui.available_width() - 8.0),
-                                            );
-                                            resp.request_focus();
-                                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                                save_note = Some((
-                                                    profile.name.clone(),
-                                                    sanitize_label(buf),
-                                                ));
-                                            } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                            {
-                                                cancel_note = true;
-                                            }
+                                    let is_confirming = self.confirm_delete.as_deref()
+                                        == Some(profile.name.as_str());
+                                    let collision = self.has_label_email_collision(profile);
+
+                                    let row_h = if in_manage {
+                                        if is_renaming || is_editing_note || is_confirming {
+                                            186.0
+                                        } else if idx == 0 {
+                                            148.0
+                                        } else {
+                                            147.0
                                         }
-                                    } else if !profile.note.is_empty() {
-                                        ui.label(
-                                            egui::RichText::new(&profile.note)
-                                                .size(11.5)
-                                                .color(theme::TEXT_SECONDARY),
+                                    } else if compact {
+                                        124.0
+                                    } else if idx == 0 {
+                                        148.0
+                                    } else {
+                                        147.0
+                                    };
+
+                                    let (row_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(sheet_w, row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    let x_left = row_rect.min.x + 16.0;
+                                    let x_right = row_rect.max.x - 16.0;
+                                    let y_top = row_rect.min.y;
+
+                                    // Identity block
+                                    let av_y = y_top + if in_manage { 16.0 } else { 18.0 };
+                                    v2::paint_avatar(
+                                        ui.painter(),
+                                        Rect::from_min_size(Pos2::new(x_left, av_y), Vec2::splat(32.0)),
+                                        &profile.name,
+                                        if is_active { v2::ACCENT } else { v2::BODY },
+                                    );
+
+                                    let text_x = x_left + 44.0;
+                                    let right_reserve = if in_manage { 86.0 } else { 90.0 };
+                                    let text_max_w = (x_right - right_reserve - text_x).max(80.0);
+
+                                    let plan_text = self
+                                        .sub_map
+                                        .get(&profile.name)
+                                        .map(|s| s.plan_type.as_str())
+                                        .or(profile.info.plan.as_deref());
+                                    let plan_w = plan_text
+                                        .map(|pl| {
+                                            ui.painter()
+                                                .layout_no_wrap(pl.to_string(), v2::font_regular(13.0), v2::META)
+                                                .size()
+                                                .x
+                                                + 8.0
+                                        })
+                                        .unwrap_or(0.0);
+
+                                    let name_y = av_y - 3.5;
+                                    let rendered_name_w = v2::paint_truncated_text(
+                                        ui,
+                                        Pos2::new(text_x, name_y),
+                                        (text_max_w - plan_w).max(50.0),
+                                        &profile.label,
+                                        v2::font_semibold(16.0),
+                                        v2::INK,
+                                    );
+                                    if let Some(pl) = plan_text {
+                                        ui.painter().text(
+                                            Pos2::new(text_x + rendered_name_w + 8.0, name_y + 2.5),
+                                            egui::Align2::LEFT_TOP,
+                                            pl,
+                                            v2::font_regular(13.0),
+                                            v2::META,
                                         );
                                     }
 
-                                    // Row 3: Real 5h & 7d usage bars
-                                    if let Some(u) = self.usage_map.get(&profile.name) {
-                                        if let Some(err) = &u.error {
-                                            ui.label(
-                                                egui::RichText::new(format!("Usage error: {err}"))
-                                                    .size(11.0)
-                                                    .color(theme::TEXT_MUTED),
+                                    let base_email = profile
+                                        .info
+                                        .email
+                                        .as_deref()
+                                        .unwrap_or(&profile.name);
+                                    let secondary_line = if collision {
+                                        format!("{base_email} \u{00B7} {}", profile.name)
+                                    } else {
+                                        base_email.to_string()
+                                    };
+                                    v2::paint_truncated_text(
+                                        ui,
+                                        Pos2::new(text_x, name_y + 21.0),
+                                        text_max_w,
+                                        &secondary_line,
+                                        v2::font_regular(13.0),
+                                        v2::BODY,
+                                    );
+
+                                    // --- MANAGE MODE ROW ---
+                                    if in_manage {
+                                        // Reorder arrows (hidden while editing/confirming this row)
+                                        if !is_renaming && !is_editing_note && !is_confirming {
+                                            let up_rect = Rect::from_min_size(
+                                                Pos2::new(x_right - 70.0, av_y + 1.0),
+                                                Vec2::new(32.0, 30.0),
+                                            );
+                                            let dn_rect = Rect::from_min_size(
+                                                Pos2::new(x_right - 32.0, av_y + 1.0),
+                                                Vec2::new(32.0, 30.0),
+                                            );
+                                            if v2::icon_button_at(
+                                                ui,
+                                                up_rect,
+                                                ("mv_up", &profile.name),
+                                                v2::Icon::Up,
+                                                15.0,
+                                                idx > 0,
+                                                true,
+                                                8,
+                                                "Move up",
+                                            )
+                                            .clicked()
+                                            {
+                                                move_action = Some((profile.name.clone(), -1));
+                                            }
+                                            if v2::icon_button_at(
+                                                ui,
+                                                dn_rect,
+                                                ("mv_dn", &profile.name),
+                                                v2::Icon::Down,
+                                                15.0,
+                                                idx + 1 < profile_count,
+                                                true,
+                                                8,
+                                                "Move down",
+                                            )
+                                            .clicked()
+                                            {
+                                                move_action = Some((profile.name.clone(), 1));
+                                            }
+                                        }
+
+                                        if is_renaming || is_editing_note {
+                                            let lbl = if is_renaming { "Display name" } else { "Note" };
+                                            ui.painter().text(
+                                                Pos2::new(x_left, y_top + 65.0),
+                                                egui::Align2::LEFT_TOP,
+                                                lbl,
+                                                v2::font_semibold(14.0),
+                                                v2::BODY,
+                                            );
+                                            let edit_rect = Rect::from_min_size(
+                                                Pos2::new(x_left, y_top + 89.0),
+                                                Vec2::new(x_right - x_left, 40.0),
+                                            );
+                                            let buf_opt = if is_renaming {
+                                                self.renaming.as_mut().map(|(_, b)| b)
+                                            } else {
+                                                self.editing_note.as_mut().map(|(_, b)| b)
+                                            };
+                                            if let Some(buf) = buf_opt {
+                                                let mut child_ui = ui.new_child(
+                                                    egui::UiBuilder::new().max_rect(edit_rect),
+                                                );
+                                                let resp = child_ui.add_sized(
+                                                    edit_rect.size(),
+                                                    egui::TextEdit::singleline(buf)
+                                                        .font(v2::font_regular(14.0))
+                                                        .margin(egui::Margin::symmetric(12, 10)),
+                                                );
+                                                resp.request_focus();
+                                                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                    if is_renaming {
+                                                        save_rename = Some((profile.name.clone(), sanitize_label(buf)));
+                                                    } else {
+                                                        save_note = Some((profile.name.clone(), sanitize_label(buf)));
+                                                    }
+                                                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                    if is_renaming {
+                                                        cancel_rename = true;
+                                                    } else {
+                                                        cancel_note = true;
+                                                    }
+                                                }
+                                            }
+                                            let cancel_r = Rect::from_min_size(Pos2::new(x_left, y_top + 142.0), Vec2::new(70.0, 32.0));
+                                            let save_r = Rect::from_min_size(Pos2::new(x_left + 78.0, y_top + 142.0), Vec2::new(80.0, 32.0));
+                                            if v2::button_at(ui, cancel_r, ("ed_cancel", &profile.name), "Cancel", None, v2::BtnStyle::Ghost, true, 10, false).clicked() {
+                                                if is_renaming { cancel_rename = true; } else { cancel_note = true; }
+                                            }
+                                            if v2::button_at(ui, save_r, ("ed_save", &profile.name), "Save", None, v2::BtnStyle::Primary, true, 10, false).clicked() {
+                                                if is_renaming {
+                                                    if let Some((_, b)) = &self.renaming {
+                                                        save_rename = Some((profile.name.clone(), sanitize_label(b)));
+                                                    }
+                                                } else if let Some((_, b)) = &self.editing_note {
+                                                    save_note = Some((profile.name.clone(), sanitize_label(b)));
+                                                }
+                                            }
+                                        } else if is_confirming {
+                                            let prompt = if collision {
+                                                format!("Delete {} ({}) from this PC?", profile.label, profile.name)
+                                            } else {
+                                                format!("Delete {} from this PC?", profile.label)
+                                            };
+                                            ui.painter().text(
+                                                Pos2::new(x_left, y_top + 75.0),
+                                                egui::Align2::LEFT_TOP,
+                                                prompt,
+                                                v2::font_semibold(16.0),
+                                                v2::INK,
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(x_left, y_top + 101.0),
+                                                egui::Align2::LEFT_TOP,
+                                                "This removes its login, note and local profile data.",
+                                                v2::font_regular(13.0),
+                                                v2::BODY,
+                                            );
+                                            let cancel_r = Rect::from_min_size(Pos2::new(x_left, y_top + 142.0), Vec2::new(70.0, 32.0));
+                                            let del_r = Rect::from_min_size(Pos2::new(x_left + 78.0, y_top + 142.0), Vec2::new(80.0, 32.0));
+                                            if v2::button_at(ui, cancel_r, ("del_cancel", &profile.name), "Cancel", None, v2::BtnStyle::Ghost, true, 10, false).clicked() {
+                                                cancel_confirm_delete = true;
+                                            }
+                                            if v2::button_at(ui, del_r, ("del_confirm", &profile.name), "Delete", None, v2::BtnStyle::Critical, true, 10, false).clicked() {
+                                                delete_target = Some(profile.name.clone());
+                                            }
+                                        } else {
+                                            // Middle line: Active or Note
+                                            let mid_y = y_top + 69.0;
+                                            if is_active {
+                                                v2::paint_icon(
+                                                    ui.painter(),
+                                                    Rect::from_min_size(Pos2::new(x_left, mid_y + 1.5), Vec2::splat(15.0)),
+                                                    v2::Icon::Tick,
+                                                    v2::ACCENT,
+                                                );
+                                                ui.painter().text(
+                                                    Pos2::new(x_left + 21.0, mid_y),
+                                                    egui::Align2::LEFT_TOP,
+                                                    "Active",
+                                                    v2::font_semibold(13.0),
+                                                    v2::ACCENT,
+                                                );
+                                            } else if !profile.note.is_empty() {
+                                                v2::paint_icon(
+                                                    ui.painter(),
+                                                    Rect::from_min_size(Pos2::new(x_left, mid_y + 1.5), Vec2::splat(15.0)),
+                                                    v2::Icon::Note,
+                                                    v2::META,
+                                                );
+                                                v2::paint_truncated_text(
+                                                    ui,
+                                                    Pos2::new(x_left + 21.0, mid_y),
+                                                    x_right - x_left - 24.0,
+                                                    &profile.note,
+                                                    v2::font_regular(13.0),
+                                                    v2::BODY,
+                                                );
+                                            }
+
+                                            // Action row: Rename, Note, Delete
+                                            let act_y = y_top + 104.0;
+                                            let r_ren = Rect::from_min_size(Pos2::new(x_left, act_y), Vec2::new(78.0, 32.0));
+                                            let r_not = Rect::from_min_size(Pos2::new(x_left + 90.0, act_y), Vec2::new(66.0, 32.0));
+                                            let r_del = Rect::from_min_size(Pos2::new(x_left + 168.0, act_y), Vec2::new(72.0, 32.0));
+                                            if v2::button_at(ui, r_ren, ("m_ren", &profile.name), "Rename", Some((v2::Icon::Pencil, 16.0)), v2::BtnStyle::Ghost, true, 10, false).clicked() {
+                                                start_rename = Some((profile.name.clone(), profile.label.clone()));
+                                            }
+                                            if v2::button_at(ui, r_not, ("m_not", &profile.name), "Note", Some((v2::Icon::Note, 16.0)), v2::BtnStyle::Ghost, true, 10, false).clicked() {
+                                                start_note = Some((profile.name.clone(), profile.note.clone()));
+                                            }
+                                            if v2::button_at(ui, r_del, ("m_del", &profile.name), "Delete", Some((v2::Icon::Trash, 16.0)), v2::BtnStyle::Ghost, true, 10, false).clicked() {
+                                                start_confirm_delete = Some(profile.name.clone());
+                                            }
+                                        }
+                                    } else {
+                                        // --- NORMAL ACCOUNTS ROW ---
+                                        let act_rect = Rect::from_min_size(Pos2::new(x_right - 76.0, av_y), Vec2::new(76.0, 32.0));
+                                        if is_active {
+                                            v2::paint_icon(
+                                                ui.painter(),
+                                                Rect::from_min_size(Pos2::new(act_rect.min.x + 8.0, av_y + 8.0), Vec2::splat(16.0)),
+                                                v2::Icon::Tick,
+                                                v2::ACCENT,
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(act_rect.min.x + 28.0, av_y + 6.5),
+                                                egui::Align2::LEFT_TOP,
+                                                "Active",
+                                                v2::font_semibold(14.0),
+                                                v2::ACCENT,
+                                            );
+                                        } else if is_waiting {
+                                            let w_rect = Rect::from_min_size(Pos2::new(x_right - 80.0, av_y), Vec2::new(80.0, 32.0));
+                                            ui.painter().text(
+                                                w_rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "Waiting\u{2026}",
+                                                v2::font_semibold(14.0),
+                                                v2::BODY,
                                             );
                                         } else {
-                                            ui.add_space(2.0);
-                                            if let Some(h5) = u.five_hour_remaining_pct {
-                                                let r = u
-                                                    .five_hour_resets_at
-                                                    .map(|t| format_reset_countdown(now, t))
-                                                    .unwrap_or_default();
-                                                theme::paint_usage_row(ui, "5h", h5, &r);
-                                            }
-                                            if let Some(w7) = u.weekly_remaining_pct {
-                                                let r = u
-                                                    .weekly_resets_at
-                                                    .map(|t| format_reset_countdown(now, t))
-                                                    .unwrap_or_default();
-                                                theme::paint_usage_row(ui, "7d", w7, &r);
+                                            let force_focus = self.preview_focus_switch.as_deref() == Some(profile.name.as_str());
+                                            if v2::button_at(
+                                                ui,
+                                                act_rect,
+                                                ("sw", &profile.name),
+                                                "Switch",
+                                                None,
+                                                v2::BtnStyle::Secondary,
+                                                !is_switching,
+                                                10,
+                                                force_focus,
+                                            )
+                                            .clicked()
+                                            {
+                                                switch_target = Some(profile.name.clone());
                                             }
                                         }
-                                    } else if self.refreshing {
-                                        ui.label(
-                                            egui::RichText::new("Fetching usage…")
-                                                .size(11.0)
-                                                .color(theme::TEXT_MUTED),
+
+                                        // Usage bars (y_top + 65 normal, y_top + 68 compact)
+                                        let u_y = y_top + if compact { 66.0 } else { 65.0 };
+                                        if let Some(u) = self.usage_map.get(&profile.name) {
+                                            if u.error.is_some() {
+                                                v2::paint_icon(
+                                                    ui.painter(),
+                                                    Rect::from_min_size(Pos2::new(x_left, u_y + 10.0), Vec2::splat(16.0)),
+                                                    v2::Icon::Alert,
+                                                    v2::WARN,
+                                                );
+                                                ui.painter().text(
+                                                    Pos2::new(x_left + 22.0, u_y + 9.0),
+                                                    egui::Align2::LEFT_TOP,
+                                                    "Usage unavailable. Refresh to try again.",
+                                                    v2::font_regular(13.0),
+                                                    v2::BODY,
+                                                );
+                                            } else {
+                                                v2::paint_usage_bar_row(
+                                                    ui.painter(),
+                                                    x_left,
+                                                    u_y,
+                                                    x_right,
+                                                    compact,
+                                                    "5h",
+                                                    u.five_hour_remaining_pct,
+                                                    u.five_hour_resets_at,
+                                                    now,
+                                                    "No 5h limit reported",
+                                                );
+                                                v2::paint_usage_bar_row(
+                                                    ui.painter(),
+                                                    x_left,
+                                                    u_y + 22.0,
+                                                    x_right,
+                                                    compact,
+                                                    "7d",
+                                                    u.weekly_remaining_pct,
+                                                    u.weekly_resets_at,
+                                                    now,
+                                                    "No weekly limit reported",
+                                                );
+                                            }
+                                        } else if self.refreshing {
+                                            v2::paint_icon(
+                                                ui.painter(),
+                                                Rect::from_min_size(Pos2::new(x_left, u_y + 10.0), Vec2::splat(16.0)),
+                                                v2::Icon::Refresh,
+                                                v2::META,
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(x_left + 22.0, u_y + 9.0),
+                                                egui::Align2::LEFT_TOP,
+                                                "Fetching usage\u{2026}",
+                                                v2::font_regular(13.0),
+                                                v2::META,
+                                            );
+                                        }
+
+                                        // Metadata line (dropped in compact recovery mode)
+                                        if !compact {
+                                            let meta_y = y_top + 118.0;
+                                            let mut items: Vec<(String, Color32)> = Vec::new();
+                                            if let Some(sub) = self.sub_map.get(&profile.name) {
+                                                if let Some((badge, warn)) = sub.summary_badge() {
+                                                    items.push((badge, if warn { v2::LOW } else { v2::META }));
+                                                }
+                                            }
+                                            if let Some(u) = self.usage_map.get(&profile.name) {
+                                                if let Some(rc) = u.reset_credits_available {
+                                                    let s = if rc == 0 {
+                                                        "No reset credits".to_string()
+                                                    } else if rc == 1 {
+                                                        "1 reset".to_string()
+                                                    } else {
+                                                        format!("{rc} resets")
+                                                    };
+                                                    items.push((s, v2::META));
+                                                }
+                                                if let Some(bal) = &u.credit_balance {
+                                                    let s = if bal.eq_ignore_ascii_case("unlimited") {
+                                                        "Unlimited credit".to_string()
+                                                    } else {
+                                                        format!("{bal} credit")
+                                                    };
+                                                    items.push((s, v2::META));
+                                                }
+                                            }
+                                            if !profile.note.is_empty() {
+                                                items.push((profile.note.clone(), v2::META));
+                                            }
+                                            let mut mx = x_left;
+                                            for (mi, (txt, col)) in items.iter().enumerate() {
+                                                if mi > 0 {
+                                                    let dot = ui.painter().layout_no_wrap("\u{00B7}".to_string(), v2::font_regular(12.0), v2::META);
+                                                    let dw = dot.size().x;
+                                                    if mx + 16.0 + dw > x_right {
+                                                        break;
+                                                    }
+                                                    ui.painter().galley(Pos2::new(mx + 8.0, meta_y), dot, v2::META);
+                                                    mx += 16.0 + dw;
+                                                }
+                                                let avail_w = x_right - mx;
+                                                if avail_w < 30.0 {
+                                                    break;
+                                                }
+                                                let w_used = v2::paint_truncated_text(
+                                                    ui,
+                                                    Pos2::new(mx, meta_y),
+                                                    avail_w,
+                                                    txt,
+                                                    v2::font_regular(12.0),
+                                                    *col,
+                                                );
+                                                mx += w_used;
+                                            }
+                                        }
+                                    }
+
+                                    // 1pt divider inset 16 between rows
+                                    if idx + 1 < profile_count {
+                                        let (div_rect, _) = ui.allocate_exact_size(Vec2::new(sheet_w, 1.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(Pos2::new(div_rect.min.x + 16.0, div_rect.min.y), Vec2::new(sheet_w - 32.0, 1.0)),
+                                            CornerRadius::ZERO,
+                                            v2::LINE,
                                         );
                                     }
-                                });
-                            ui.add_space(4.0);
-                        }
+                                }
+                            });
                     });
 
+                // Apply deferred state mutations
                 if let Some((name, delta)) = move_action {
                     self.move_profile(&name, delta);
                 }
@@ -4626,10 +6312,12 @@ impl eframe::App for CodexSwitchApp {
                     } else {
                         self.labels.insert(name.clone(), new_label);
                     }
-                    let _ = save_kv_map(&self.paths.labels_file, &self.labels);
+                    if !self.preview_mode {
+                        let _ = save_kv_map(&self.paths.labels_file, &self.labels);
+                        self.reload_profiles();
+                    }
                     self.renaming = None;
-                    self.reload_profiles();
-                    self.set_status("Label updated", false);
+                    self.footer_banner = Some(FooterBanner::Success("Name updated".to_string()));
                 } else if cancel_rename {
                     self.renaming = None;
                 }
@@ -4639,34 +6327,65 @@ impl eframe::App for CodexSwitchApp {
                     } else {
                         self.notes.insert(name.clone(), new_note);
                     }
-                    let _ = save_kv_map(&self.paths.notes_file, &self.notes);
+                    if !self.preview_mode {
+                        let _ = save_kv_map(&self.paths.notes_file, &self.notes);
+                        self.reload_profiles();
+                    }
                     self.editing_note = None;
-                    self.reload_profiles();
-                    self.set_status("Note updated", false);
+                    self.footer_banner = Some(FooterBanner::Success("Note updated".to_string()));
                 } else if cancel_note {
                     self.editing_note = None;
                 }
 
-                #[cfg(windows)]
-                if let Some(target) = switch_target {
-                    self.begin_switch(target);
-                }
-                #[cfg(windows)]
-                if let Some(target) = delete_target {
-                    self.delete_profile(&target);
+                if !self.preview_mode {
+                    #[cfg(windows)]
+                    if let Some(target) = switch_target {
+                        self.begin_switch(target);
+                    }
+                    #[cfg(windows)]
+                    if let Some(target) = delete_target {
+                        self.delete_profile(&target);
+                    }
                 }
             });
     }
 }
 
+fn parse_preview_args() -> (Option<String>, Option<(f32, f32)>, Option<PathBuf>) {
+    let mut args = env::args().skip(1);
+    let mut preview = None;
+    let mut size = None;
+    let mut capture = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--preview" => preview = args.next(),
+            "--size" => {
+                if let Some(s) = args.next() {
+                    if let Some((w, h)) = s.split_once('x') {
+                        if let (Ok(wf), Ok(hf)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                            size = Some((wf, hf));
+                        }
+                    }
+                }
+            }
+            "--capture" => capture = args.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+    (preview, size, capture)
+}
+
 fn main() -> eframe::Result<()> {
+    let (preview_screen, custom_size, capture_path) = parse_preview_args();
+
     #[cfg(windows)]
-    let _instance_guard = match win32::acquire_single_instance(
-        "Local\\codex-switch-single-instance",
-        APP_TITLE,
-    ) {
-        Some(g) => g,
-        None => return Ok(()),
+    let _instance_guard = if preview_screen.is_none() {
+        match win32::acquire_single_instance("Local\\codex-switch-single-instance", APP_TITLE) {
+            Some(g) => Some(g),
+            None => return Ok(()),
+        }
+    } else {
+        None
     };
 
     let paths = match AppPaths::resolve() {
@@ -4677,8 +6396,16 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    let (win_w, win_h) = custom_size.unwrap_or_else(|| {
+        if preview_screen.as_deref() == Some("08-recovery-3") {
+            (380.0, 360.0)
+        } else {
+            (450.0, 560.0)
+        }
+    });
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([450.0, 560.0])
+        .with_inner_size([win_w, win_h])
         .with_min_inner_size([380.0, 360.0])
         .with_resizable(true);
     if let Some(icon) = load_window_icon_from_ico(ICON_ICO) {
@@ -4694,9 +6421,17 @@ fn main() -> eframe::Result<()> {
         APP_TITLE,
         options,
         Box::new(move |cc| {
-            theme::install_native_font(&cc.egui_ctx);
-            theme::apply_visuals(&cc.egui_ctx);
-            Ok(Box::new(CodexSwitchApp::new(paths)))
+            v2::install_fonts(&cc.egui_ctx);
+            v2::apply_visuals(&cc.egui_ctx);
+            if let Some(screen) = preview_screen {
+                Ok(Box::new(CodexSwitchApp::new_preview(
+                    paths,
+                    &screen,
+                    capture_path,
+                )))
+            } else {
+                Ok(Box::new(CodexSwitchApp::new(paths)))
+            }
         }),
     )
 }
