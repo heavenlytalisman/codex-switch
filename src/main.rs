@@ -13,7 +13,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const APP_TITLE: &str = "codex-switch";
+const APP_TITLE: &str = "Codex Switch";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CRED_PREFIX: &str = "codex-switch:";
 const CHUNK_MAGIC: &[u8; 4] = b"CSW1";
@@ -1285,7 +1285,7 @@ mod win32 {
                 } else if event == WM_RBUTTONUP {
                     let menu = CreatePopupMenu();
                     if menu != 0 {
-                        let open = to_wide("Open codex-switch");
+                        let open = to_wide("Open Codex Switch");
                         let refresh = to_wide("Refresh usage");
                         let quit = to_wide("Quit");
                         AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
@@ -1384,7 +1384,7 @@ mod win32 {
                 let mut nid = Self::make_nid(hwnd, icon);
                 nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.u_callback_message = WM_TRAY;
-                copy_wide_fixed("codex-switch", &mut nid.sz_tip);
+                copy_wide_fixed("Codex Switch", &mut nid.sz_tip);
                 Shell_NotifyIconW(NIM_ADD, &nid);
                 let _ = ready_tx.send(Some((hwnd, icon)));
 
