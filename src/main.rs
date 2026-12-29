@@ -3727,19 +3727,28 @@ mod v2 {
         ctx.set_style(style);
     }
 
-    pub fn fade_duration() -> f32 {
+    pub fn anim_duration(secs: f32) -> f32 {
         #[cfg(windows)]
         {
             if super::win32::animations_enabled() {
-                0.12
+                secs
             } else {
                 0.0
             }
         }
         #[cfg(not(windows))]
         {
-            0.12
+            secs
         }
+    }
+
+    pub fn fade_duration() -> f32 {
+        anim_duration(0.12)
+    }
+
+    pub fn ease_out_cubic(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
     }
 
     pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -4143,38 +4152,34 @@ mod v2 {
                 _ => (DISABLED, Stroke::NONE, META),
             }
         } else {
-            let hov = resp.hovered();
+            let hov_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+                id.with("hov"),
+                resp.hovered(),
+                fade_duration(),
+            ));
             match style {
                 BtnStyle::Primary => (
-                    if hov {
-                        Color32::from_rgb(0x74, 0xE8, 0xBE)
-                    } else {
-                        ACCENT
-                    },
+                    lerp_color(ACCENT, Color32::from_rgb(0x74, 0xE8, 0xBE), hov_t),
                     Stroke::NONE,
                     ACCENT_INK,
                 ),
                 BtnStyle::Secondary => (
-                    if hov { HOVER } else { BUTTON },
+                    lerp_color(BUTTON, HOVER, hov_t),
                     Stroke::new(1.0_f32, BUTTON_EDGE),
                     INK,
                 ),
                 BtnStyle::Ghost => (
-                    if hov { HOVER } else { Color32::TRANSPARENT },
+                    lerp_color(Color32::from_rgba_unmultiplied(0x55, 0x57, 0x5D, 0), HOVER, hov_t),
                     Stroke::NONE,
-                    if hov { INK } else { BODY },
+                    lerp_color(BODY, INK, hov_t),
                 ),
                 BtnStyle::GhostAccent => (
-                    if hov { HOVER } else { Color32::TRANSPARENT },
+                    lerp_color(Color32::from_rgba_unmultiplied(0x55, 0x57, 0x5D, 0), HOVER, hov_t),
                     Stroke::NONE,
                     ACCENT,
                 ),
                 BtnStyle::Critical => (
-                    if hov {
-                        Color32::from_rgb(0x68, 0x35, 0x38)
-                    } else {
-                        CRITICAL
-                    },
+                    lerp_color(CRITICAL, Color32::from_rgb(0x68, 0x35, 0x38), hov_t),
                     Stroke::NONE,
                     LOW,
                 ),
@@ -4255,25 +4260,30 @@ mod v2 {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let painter = ui.painter();
+        let hov_t = if enabled {
+            ease_out_cubic(ui.ctx().animate_bool_with_time(
+                id.with("ihov"),
+                resp.hovered(),
+                fade_duration(),
+            ))
+        } else {
+            0.0
+        };
         let bg = if !enabled {
             if filled {
                 DISABLED
             } else {
                 Color32::TRANSPARENT
             }
-        } else if resp.hovered() {
-            HOVER
         } else if filled {
-            BUTTON
+            lerp_color(BUTTON, HOVER, hov_t)
         } else {
-            Color32::TRANSPARENT
+            lerp_color(Color32::from_rgba_unmultiplied(0x55, 0x57, 0x5D, 0), HOVER, hov_t)
         };
         let fg = if !enabled {
             Color32::from_rgb(0x6C, 0x6E, 0x74)
-        } else if resp.hovered() {
-            INK
         } else {
-            BODY
+            lerp_color(BODY, INK, hov_t)
         };
         if bg != Color32::TRANSPARENT {
             painter.rect_filled(rect, CornerRadius::same(radius), bg);
@@ -4320,14 +4330,20 @@ mod v2 {
             *on = !*on;
             changed = true;
         }
+        let t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+            id.with("tgl"),
+            *on,
+            anim_duration(0.14),
+        ));
         let painter = ui.painter();
-        let (bg, knob_col, kx) = if !enabled {
-            let x = if *on { rect.max.x - 13.0 } else { rect.min.x + 13.0 };
-            (DISABLED, META, x)
-        } else if *on {
-            (ACCENT, ACCENT_INK, rect.max.x - 13.0)
+        let kx = (rect.min.x + 13.0) + ((rect.max.x - 13.0) - (rect.min.x + 13.0)) * t;
+        let (bg, knob_col) = if !enabled {
+            (DISABLED, META)
         } else {
-            (FIELD_EDGE, KNOB, rect.min.x + 13.0)
+            (
+                lerp_color(FIELD_EDGE, ACCENT, t),
+                lerp_color(KNOB, ACCENT_INK, t),
+            )
         };
         painter.rect_filled(rect, CornerRadius::same(13), bg);
         painter.circle_filled(Pos2::new(kx, rect.center().y), 10.0, knob_col);
@@ -4417,7 +4433,9 @@ mod v2 {
     }
 
     pub fn paint_usage_bar_row(
-        painter: &egui::Painter,
+        ui: &egui::Ui,
+        anim_id: egui::Id,
+        instant: bool,
         x_start: f32,
         y: f32,
         content_right: f32,
@@ -4428,6 +4446,7 @@ mod v2 {
         now: u64,
         missing_copy: &str,
     ) {
+        let painter = ui.painter();
         // Label at x_start (22pt wide)
         painter.text(
             Pos2::new(x_start, y + 1.0),
@@ -4455,10 +4474,17 @@ mod v2 {
         let track_w = (pct_right - pct_w - 8.0 - track_x).max(60.0);
         let track_rect = Rect::from_min_size(Pos2::new(track_x, y + 7.0), Vec2::new(track_w, 6.0));
         painter.rect_filled(track_rect, CornerRadius::same(3), TRACK);
-        if p > 0 {
-            let fill_w = (track_w * (p as f32 / 100.0)).clamp(0.0, track_w);
-            let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
-            painter.rect_filled(fill_rect, CornerRadius::same(3), quota_color(p));
+        let anim_frac = ui.ctx().animate_value_with_time(
+            anim_id,
+            p as f32 / 100.0,
+            if instant { 0.0 } else { anim_duration(0.22) },
+        );
+        if p > 0 || anim_frac > 0.005 {
+            let fill_w = (track_w * anim_frac).clamp(0.0, track_w);
+            if fill_w > 0.5 {
+                let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, 6.0));
+                painter.rect_filled(fill_rect, CornerRadius::same(3), quota_color(p));
+            }
         }
 
         painter.text(
@@ -5884,7 +5910,29 @@ impl eframe::App for CodexSwitchApp {
                             );
                             p.rect_filled(seg_outer, CornerRadius::same(10), v2::FIELD);
                             let seg_w = (seg_outer.width() - 18.0) / 4.0;
-                            for (i, (val, lbl)) in [(0u8, "Off"), (10, "10%"), (20, "20%"), (30, "30%")].iter().enumerate() {
+                            let alert_vals = [(0u8, "Off"), (10, "10%"), (20, "20%"), (30, "30%")];
+                            let alert_sel_idx = alert_vals
+                                .iter()
+                                .position(|(v, _)| *v == self.settings.low_alert_pct)
+                                .unwrap_or(2) as f32;
+                            let anim_alert_idx = ctx.animate_value_with_time(
+                                egui::Id::new("seg_alert_pill"),
+                                alert_sel_idx,
+                                if self.preview_mode { 0.0 } else { v2::anim_duration(0.14) },
+                            );
+                            let pill_r = Rect::from_min_size(
+                                Pos2::new(
+                                    seg_outer.min.x + 3.0 + anim_alert_idx * (seg_w + 4.0),
+                                    seg_outer.min.y + 3.0,
+                                ),
+                                Vec2::new(seg_w, 30.0),
+                            );
+                            ui.painter().rect_filled(
+                                pill_r,
+                                CornerRadius::same(8),
+                                if tray_on { v2::HOVER } else { v2::DISABLED },
+                            );
+                            for (i, (val, lbl)) in alert_vals.iter().enumerate() {
                                 let sr = Rect::from_min_size(
                                     Pos2::new(seg_outer.min.x + 3.0 + i as f32 * (seg_w + 4.0), seg_outer.min.y + 3.0),
                                     Vec2::new(seg_w, 30.0),
@@ -5901,10 +5949,6 @@ impl eframe::App for CodexSwitchApp {
                                 if resp.clicked() {
                                     self.settings.low_alert_pct = *val;
                                     changed = true;
-                                }
-                                if sel {
-                                    let bg = if tray_on { v2::HOVER } else { v2::DISABLED };
-                                    ui.painter().rect_filled(sr, CornerRadius::same(8), bg);
                                 }
                                 if tray_on && resp.has_focus() {
                                     v2::paint_focus_ring(ui.painter(), sr, 8);
@@ -5957,7 +6001,25 @@ impl eframe::App for CodexSwitchApp {
                             );
                             p.rect_filled(sc_outer, CornerRadius::same(10), v2::FIELD);
                             let sc_w = (sc_outer.width() - 18.0) / 4.0;
-                            for (i, (val, lbl)) in [(80u8, "80%"), (85, "85%"), (90, "90%"), (100, "100%")].iter().enumerate() {
+                            let scale_vals = [(80u8, "80%"), (85, "85%"), (90, "90%"), (100, "100%")];
+                            let sc_sel_idx = scale_vals
+                                .iter()
+                                .position(|(v, _)| *v == self.settings.ui_scale_pct)
+                                .unwrap_or(3) as f32;
+                            let anim_sc_idx = ctx.animate_value_with_time(
+                                egui::Id::new("seg_scale_pill"),
+                                sc_sel_idx,
+                                if self.preview_mode { 0.0 } else { v2::anim_duration(0.14) },
+                            );
+                            let sc_pill = Rect::from_min_size(
+                                Pos2::new(
+                                    sc_outer.min.x + 3.0 + anim_sc_idx * (sc_w + 4.0),
+                                    sc_outer.min.y + 3.0,
+                                ),
+                                Vec2::new(sc_w, 30.0),
+                            );
+                            ui.painter().rect_filled(sc_pill, CornerRadius::same(8), v2::HOVER);
+                            for (i, (val, lbl)) in scale_vals.iter().enumerate() {
                                 let sr = Rect::from_min_size(
                                     Pos2::new(sc_outer.min.x + 3.0 + i as f32 * (sc_w + 4.0), sc_outer.min.y + 3.0),
                                     Vec2::new(sc_w, 30.0),
@@ -5974,9 +6036,6 @@ impl eframe::App for CodexSwitchApp {
                                 if resp.clicked() {
                                     self.settings.ui_scale_pct = *val;
                                     changed = true;
-                                }
-                                if sel {
-                                    ui.painter().rect_filled(sr, CornerRadius::same(8), v2::HOVER);
                                 }
                                 if resp.has_focus() {
                                     v2::paint_focus_ring(ui.painter(), sr, 8);
@@ -6839,7 +6898,9 @@ impl eframe::App for CodexSwitchApp {
                                                 );
                                             } else {
                                                 v2::paint_usage_bar_row(
-                                                    ui.painter(),
+                                                    ui,
+                                                    egui::Id::new(("bar5h", &profile.name)),
+                                                    self.preview_mode,
                                                     x_left,
                                                     u_y,
                                                     x_right,
@@ -6851,7 +6912,9 @@ impl eframe::App for CodexSwitchApp {
                                                     "No 5h limit reported",
                                                 );
                                                 v2::paint_usage_bar_row(
-                                                    ui.painter(),
+                                                    ui,
+                                                    egui::Id::new(("bar7d", &profile.name)),
+                                                    self.preview_mode,
                                                     x_left,
                                                     u_y + 22.0,
                                                     x_right,
