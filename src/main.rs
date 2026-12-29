@@ -1133,13 +1133,13 @@ mod win32 {
         {
             return Err("invalid account_id".to_string());
         }
+        if access_token.is_empty() || !access_token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid access_token".to_string());
+        }
         let agent = to_wide(&format!("codex-switch/{APP_VERSION}"));
         let host = to_wide("chatgpt.com");
         let verb = to_wide("GET");
         let path = to_wide(&format!("/backend-api/subscriptions?account_id={account_id}"));
-        let headers = to_wide(&format!(
-            "Authorization: Bearer {access_token}\r\nAccept: application/json\r\nChatGPT-Account-ID: {account_id}\r\nOpenAI-Beta: codex-1\r\nOriginator: codex-switch\r\n"
-        ));
 
         unsafe {
             let session = WinHttpOpen(
@@ -1183,12 +1183,25 @@ mod win32 {
                 4,
             );
 
+            let mut headers = {
+                let raw = ZeroizingBuf::new(
+                    format!(
+                        "Authorization: Bearer {access_token}\r\nAccept: application/json\r\nChatGPT-Account-ID: {account_id}\r\nOpenAI-Beta: codex-1\r\nOriginator: codex-switch\r\n"
+                    )
+                    .into_bytes(),
+                );
+                to_wide(std::str::from_utf8(raw.as_slice()).unwrap_or(""))
+            };
             let _ = WinHttpAddRequestHeaders(
                 request,
                 headers.as_ptr(),
                 u32::MAX,
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
             );
+            for unit in &mut headers {
+                ptr::write_volatile(unit, 0);
+            }
+            compiler_fence(Ordering::SeqCst);
 
             let sent = WinHttpSendRequest(request, ptr::null(), 0, ptr::null(), 0, 0, 0);
             if sent == 0 || WinHttpReceiveResponse(request, ptr::null_mut()) == 0 {
@@ -3223,7 +3236,9 @@ impl CodexSwitchApp {
 
                 let subscription = extract_access_token_and_account(current_auth.as_slice())
                     .and_then(|(token, acc_id)| {
-                        win32::winhttp_get_subscription(&token, &acc_id)
+                        let token = ZeroizingBuf::new(token.into_bytes());
+                        let token_str = std::str::from_utf8(token.as_slice()).ok()?;
+                        win32::winhttp_get_subscription(token_str, &acc_id)
                             .ok()
                             .filter(|(code, _)| *code == 200)
                             .and_then(|(_, body)| parse_subscription_response(&body))
@@ -7903,6 +7918,15 @@ mod tests {
             }
             _ => panic!("expected AddAccount mode to be preserved on save error"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winhttp_rejects_invalid_token_and_account_id() {
+        assert!(win32::winhttp_get_subscription("", "acc-123").is_err());
+        assert!(win32::winhttp_get_subscription("tok\r\nX-Injected: 1", "acc-123").is_err());
+        assert!(win32::winhttp_get_subscription("tok with space", "acc-123").is_err());
+        assert!(win32::winhttp_get_subscription("valid.jwt-token_1", "../bad").is_err());
     }
 
     #[cfg(windows)]

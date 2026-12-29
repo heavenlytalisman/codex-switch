@@ -11,8 +11,8 @@ $asset = $release.assets | Where-Object { $_.name -eq 'codex-switch.exe' } | Sel
 if (-not $asset) {
     throw "codex-switch.exe asset not found in latest release of $repo"
 }
-if ($asset.browser_download_url -notlike 'https://*') {
-    throw "Refusing non-HTTPS download URL: $($asset.browser_download_url)"
+if ($asset.browser_download_url -notlike "https://github.com/$repo/releases/download/*") {
+    throw "Refusing unexpected download URL: $($asset.browser_download_url)"
 }
 
 Write-Host "Downloading $($asset.name) ($($release.tag_name))..."
