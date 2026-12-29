@@ -1,4 +1,4 @@
-#define MyAppName "codex-switch"
+#define MyAppName "Codex Switch"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "heavenlytalisman"
 #define MyAppURL "https://github.com/heavenlytalisman/codex-switch"
@@ -12,7 +12,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-DefaultDirName={localappdata}\Programs\{#MyAppName}
+DefaultDirName={localappdata}\Programs\codex-switch
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

@@ -2590,7 +2590,7 @@ mod codex_rpc {
         rx: &mpsc::Receiver<String>,
     ) -> Result<(), String> {
         let init = format!(
-            r#"{{"method":"initialize","id":0,"params":{{"clientInfo":{{"name":"codex_switch","title":"codex-switch","version":{}}}}}}}"#,
+            r#"{{"method":"initialize","id":0,"params":{{"clientInfo":{{"name":"codex_switch","title":"Codex Switch","version":{}}}}}}}"#,
             json_escape(APP_VERSION)
         );
         send_line(stdin, &init)?;
@@ -3165,16 +3165,16 @@ impl CodexSwitchApp {
                 .unwrap_or(active.as_str());
             if let Some(u) = self.usage_map.get(active) {
                 match (u.five_hour_remaining_pct, u.weekly_remaining_pct) {
-                    (Some(h5), Some(w7)) => format!("codex-switch · {label} ({h5}% 5h / {w7}% 7d)"),
-                    (None, Some(w7)) => format!("codex-switch · {label} ({w7}% 7d)"),
-                    (Some(h5), None) => format!("codex-switch · {label} ({h5}% 5h)"),
-                    (None, None) => format!("codex-switch · {label}"),
+                    (Some(h5), Some(w7)) => format!("Codex Switch \u{00B7} {label} ({h5}% 5h / {w7}% 7d)"),
+                    (None, Some(w7)) => format!("Codex Switch \u{00B7} {label} ({w7}% 7d)"),
+                    (Some(h5), None) => format!("Codex Switch \u{00B7} {label} ({h5}% 5h)"),
+                    (None, None) => format!("Codex Switch \u{00B7} {label}"),
                 }
             } else {
-                format!("codex-switch · {label}")
+                format!("Codex Switch \u{00B7} {label}")
             }
         } else {
-            "codex-switch".to_string()
+            "Codex Switch".to_string()
         };
         tray.set_tooltip(&tip);
     }
@@ -6120,7 +6120,7 @@ impl eframe::App for CodexSwitchApp {
                                 sub_title_col,
                             );
                             let desc_close = p.layout(
-                                "Keep codex-switch running in the tray when you close the window.".to_string(),
+                                "Keep Codex Switch running in the tray when you close the window.".to_string(),
                                 v2::font_regular(13.0),
                                 sub_body_col,
                                 (w - 92.0).max(160.0),

@@ -18,7 +18,9 @@ if ($asset.browser_download_url -notlike 'https://*') {
 Write-Host "Downloading $($asset.name) ($($release.tag_name))..."
 Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $exePath -UseBasicParsing
 
-$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\codex-switch.lnk'
+$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Codex Switch.lnk'
+$oldMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\codex-switch.lnk'
+Remove-Item $oldMenu -ErrorAction SilentlyContinue
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($startMenu)
 $shortcut.TargetPath = $exePath
@@ -26,5 +28,5 @@ $shortcut.WorkingDirectory = $installDir
 $shortcut.IconLocation = "$exePath,0"
 $shortcut.Save()
 
-Write-Host "Installed codex-switch to $exePath"
+Write-Host "Installed Codex Switch to $exePath"
 Write-Host "Start Menu shortcut created at $startMenu"
