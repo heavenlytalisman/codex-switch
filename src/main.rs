@@ -5955,7 +5955,9 @@ impl eframe::App for CodexSwitchApp {
                 if !self.refreshing && resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                let rcol = if resp.hovered() && !self.refreshing {
+                let rcol = if self.refreshing {
+                    v2::pal().accent
+                } else if resp.hovered() {
                     v2::pal().ink
                 } else {
                     v2::pal().body
@@ -5971,7 +5973,7 @@ impl eframe::App for CodexSwitchApp {
                     p,
                     Rect::from_min_size(Pos2::new(right - 25.0, cy - 9.0), Vec2::splat(18.0)),
                     v2::Icon::Refresh,
-                    if self.refreshing { v2::pal().accent } else { rcol },
+                    rcol,
                     if self.refreshing { spin_angle } else { 0.0 },
                 );
                 if resp.clicked() {
@@ -6255,8 +6257,8 @@ impl eframe::App for CodexSwitchApp {
 
                             ui.add_space(16.0);
 
-                            // Card 3: Appearance (Theme + Interface scale, height 278)
-                            let (c3, _) = ui.allocate_exact_size(Vec2::new(w, 278.0), egui::Sense::hover());
+                            // Card 3: Appearance (Theme + Interface scale, height 286 for 2-line wrap at 380w)
+                            let (c3, _) = ui.allocate_exact_size(Vec2::new(w, 286.0), egui::Sense::hover());
                             let p = ui.painter();
                             p.rect_filled(c3, CornerRadius::same(15), v2::pal().sheet);
 
@@ -6336,21 +6338,21 @@ impl eframe::App for CodexSwitchApp {
 
                             // Divider
                             ui.painter().rect_filled(
-                                Rect::from_min_size(Pos2::new(c3.min.x + 16.0, c3.min.y + 132.0), Vec2::new(w - 32.0, 1.0)),
+                                Rect::from_min_size(Pos2::new(c3.min.x + 16.0, c3.min.y + 138.0), Vec2::new(w - 32.0, 1.0)),
                                 CornerRadius::ZERO,
                                 v2::pal().line,
                             );
 
                             // Interface scale segmented control
                             ui.painter().text(
-                                Pos2::new(c3.min.x + 16.0, c3.min.y + 148.0),
+                                Pos2::new(c3.min.x + 16.0, c3.min.y + 154.0),
                                 egui::Align2::LEFT_TOP,
                                 "Interface scale",
                                 v2::font_semibold(15.0),
                                 v2::pal().ink,
                             );
                             let sc_outer = Rect::from_min_size(
-                                Pos2::new(c3.min.x + 16.0, c3.min.y + 179.0),
+                                Pos2::new(c3.min.x + 16.0, c3.min.y + 185.0),
                                 Vec2::new(w - 32.0, 36.0),
                             );
                             ui.painter().rect_filled(sc_outer, CornerRadius::same(10), v2::pal().field);
@@ -6409,7 +6411,7 @@ impl eframe::App for CodexSwitchApp {
                                 v2::pal().body,
                                 w - 32.0,
                             );
-                            ui.painter().galley(Pos2::new(c3.min.x + 16.0, c3.min.y + 226.0), desc5, v2::pal().body);
+                            ui.painter().galley(Pos2::new(c3.min.x + 16.0, c3.min.y + 232.0), desc5, v2::pal().body);
                         });
                     if changed && !self.preview_mode {
                         self.settings.save(&self.paths.settings_file);
