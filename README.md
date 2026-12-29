@@ -11,7 +11,8 @@
 
 <p align="center">
   <a href="https://github.com/heavenlytalisman/codex-switch/releases/latest"><strong>Download for Windows</strong></a> ·
-  <a href="#switch-accounts">Quick start</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#usage-and-alerts">Usage</a> ·
   <a href="#settings">Settings</a> ·
   <a href="#light-and-dark-themes">Themes</a> ·
   <a href="#build-for-windows">Build from source</a>
@@ -22,13 +23,17 @@
     <source media="(prefers-color-scheme: light)" srcset="assets/readme/accounts-light.png">
     <img src="assets/readme/accounts.png" width="405" alt="Studio is active with 14% left in its five-hour window. Personal has 86% left and Research has 64%.">
   </picture>
+  <br>
+  <sub>Sample accounts with five-hour and weekly limits</sub>
 </p>
 
-## Install on Windows
+## Quick start
 
-Install Codex for Windows first. Then choose a file from the [latest release](https://github.com/heavenlytalisman/codex-switch/releases/latest).
+### Install on Windows
 
-- **Installer** — Run `codex-switch-setup-*.exe` to install Codex Switch for your Windows account and add a Start menu shortcut.
+Install Codex for Windows first. Then choose how to run Codex Switch.
+
+- **Installer** — Run `codex-switch-setup-*.exe` from the [latest release](https://github.com/heavenlytalisman/codex-switch/releases/latest) to install for your Windows account and add a Start menu shortcut.
 - **Standalone** — Download [`codex-switch.exe`](https://github.com/heavenlytalisman/codex-switch/releases/latest/download/codex-switch.exe) and run it directly.
 
 <details>
@@ -42,35 +47,29 @@ irm https://raw.githubusercontent.com/heavenlytalisman/codex-switch/main/install
 
 </details>
 
-## Switch accounts
+### Switch accounts
 
 1. **Save your first login.** If Codex is signed in, choose **Save current account**. Otherwise, choose **Add account** → **Sign in with browser**.
-2. **Add a second account.** Choose **Add** → **Sign in with browser** to keep Codex open while you sign in. **Save current login** saves the login Codex is already using.
-3. **Compare what’s left.** The **5h** and **7d** bars show the remaining allowance and reset time for each window.
-4. **Save your work, then choose Switch.** If Codex is open, Codex Switch restarts it with the selected login. Local chats stay available. The **Active** checkmark moves when the switch succeeds.
+2. **Add another account.** Choose **Add** → **Sign in with browser**. Codex stays open while you sign in. Leave **Profile ID** blank to keep [workspaces that share an email](#add-and-manage-profiles) separate.
+3. **Check the limits.** Compare the remaining five-hour and weekly allowances and their reset times on **Accounts**.
+4. **Save your work, then choose Switch.** If Codex is open, Codex Switch restarts it with the selected login. The **Active** checkmark moves when the switch succeeds.
 
-### Add and manage profiles
+Local chats stay on this PC. [Saved logins](#how-it-works) live in Windows Credential Manager.
 
-Leave **Profile ID** blank to distinguish workspaces automatically. When two profiles share a name and email, their saved IDs appear in the account list and delete confirmation. If you enter an existing ID, the form warns you which login you’ll replace. A failed save keeps your entries.
+<details>
+<summary>Browser sign-in or usage checks can't find Codex</summary>
 
-Use **Manage** to reorder profiles, rename them, add notes or remove a saved login from this PC.
+Both features need `codex.exe`. Codex Switch looks for it in the Codex installation and on `PATH`. To use another copy, set `CODEX_CLI_PATH` to its full path.
 
-<p align="center">
-  <img src="assets/readme/add.png" width="365" alt="Add account with optional profile ID, display name and note, plus browser and current login options">
-  &nbsp;
-  <img src="assets/readme/manage.png" width="365" alt="Manage profiles with reorder arrows, Rename, Note and Delete controls">
-</p>
+</details>
 
-Hover over a shortened name or email, or focus it with <kbd>Tab</kbd>, to see the full value. In **Rename** and **Note**, <kbd>Enter</kbd> saves and <kbd>Esc</kbd> cancels. Focus returns to the button you used. After deletion, focus moves to a nearby profile or **Add** if the list is empty.
+## Usage and alerts
 
-## Settings
+Each bar shows the **remaining** allowance. In the screenshot, Studio has 14% left in its **5h** window, which resets in 36 minutes. Personal has 86% left. The **7d** bar tracks the weekly allowance separately.
 
-Select the gear on **Accounts** to open Settings. Changes save automatically. [View all default settings](assets/readme/settings.png).
+**Refresh** checks all saved accounts. Automatic checks run every five minutes by default. While new readings load, you’ll see the previous values or gray placeholders for a first reading. **0% left** means the allowance is exhausted. Missing limits are labeled separately.
 
-### Usage and alerts
-
-- **Refresh** checks every saved account. Automatic checks run every five minutes by default. During a refresh, profiles keep their previous readings. Gray placeholders mean the first reading is still loading. **0% left** means you’ve used the allowance. Missing limits are labeled separately.
-- **Low-quota alert** notifies you when either limit on the active account reaches the selected threshold or falls below it. Choose **10%**, **20%** (default), **30%** or **Off**.
+- **Low-quota alert** applies to the active account. Windows notifies you when either allowance reaches the threshold or falls below it. Choose **10%**, **20%** (default), **30%** or **Off** in [Settings](#settings).
 - **Use expiring reset credits** is off by default. If enabled, a refresh can spend reset credits expiring within ten minutes on **any saved account**. Profiles show subscription dates, past-due status, reset credits and credit balances when available.
 
 ### System tray
@@ -82,6 +81,24 @@ Select the gear on **Accounts** to open Settings. Changes save automatically. [V
 </p>
 
 Turn on **Start minimized to tray** to launch without opening the window. Turning off **Show system tray icon** disables both window options and alerts while preserving your choices.
+
+## Add and manage profiles
+
+Use **Add → Save current login** to save the login Codex is already using. A failed save keeps your entries. Use **Manage** to reorder profiles, rename them, add notes or remove a saved login from this PC.
+
+<p align="center">
+  <img src="assets/readme/add.png" width="365" alt="Add account with optional profile ID, display name and note, plus browser and current login options">
+  &nbsp;
+  <img src="assets/readme/manage.png" width="365" alt="Manage profiles with reorder arrows, Rename, Note and Delete controls">
+</p>
+
+**Shared email addresses.** Leave **Profile ID** blank for automatic naming. When two profiles share a name and email, the account list and delete confirmation show the saved ID. If you enter an existing ID, the form identifies the login you’re about to replace.
+
+**Keyboard controls.** Focus a shortened name or email with <kbd>Tab</kbd> or hover over it to see the full value. In **Rename** and **Note**, <kbd>Enter</kbd> saves and <kbd>Esc</kbd> cancels. Focus returns to the button you used. After deletion, focus moves to a nearby profile or **Add** if the list is empty.
+
+## Settings
+
+Select the gear on **Accounts** to change [usage alerts](#usage-and-alerts), [tray behavior](#system-tray), theme or interface scale. Changes save automatically. [View all default settings](assets/readme/settings.png).
 
 ### Light and dark themes
 
@@ -95,7 +112,7 @@ In **Settings → Theme**, choose **Light** or **Dark** to keep a fixed appearan
 
 ### Appearance and shortcuts
 
-For smaller screens, set **Interface scale** to 80%, 85% or 90% instead of 100%. You can also resize the window from 450 × 560 down to 380 × 360. In **Add account**, both actions stay visible while you scroll the fields.
+For smaller screens, reduce **Interface scale** from 100% to 90%, 85% or 80%. You can also resize the window from 450 × 560 down to 380 × 360. In **Add account**, both actions stay visible while you scroll the fields.
 
 <p align="center">
   <img src="assets/readme/appearance.png" width="450" alt="Theme and interface scale controls with Dark and 100% selected. Smaller sizes are 80%, 85% and 90%.">
@@ -110,8 +127,6 @@ For smaller screens, set **Interface scale** to 80%, 85% or 90% instead of 100%.
 Turn off animation effects in Windows to keep refresh and switch indicators still.
 
 ## How it works
-
-The app is written in Rust with [eframe](https://crates.io/crates/eframe). Screenshots use fictional accounts.
 
 - **Saved logins.** Each saved `auth.json` snapshot lives in Windows Credential Manager under `codex-switch:<profile>`. The app splits large snapshots into chunks and zeroes the credential buffer when it drops.
 - **Local preferences.** Display names, notes, profile order, the active profile ID and settings live in text files under `%LOCALAPPDATA%\codex-switch`. Keep secrets out of profile notes.
@@ -134,7 +149,7 @@ The app is written in Rust with [eframe](https://crates.io/crates/eframe). Scree
 
 ## Build for Windows
 
-Install Rust with the `stable-x86_64-pc-windows-msvc` toolchain, the MSVC C++ build tools and the Windows SDK. The build uses `rc.exe` to embed the app icon.
+Codex Switch uses Rust and [eframe](https://crates.io/crates/eframe). Install Rust with the `stable-x86_64-pc-windows-msvc` toolchain, the MSVC C++ build tools and the Windows SDK. The build uses `rc.exe` to embed the app icon.
 
 ```powershell
 git clone https://github.com/heavenlytalisman/codex-switch.git
@@ -143,19 +158,22 @@ cargo build --release --locked
 .\target\release\codex-switch.exe
 ```
 
-Browser sign-in and usage checks need `codex.exe`. Codex Switch looks for it in the Codex installation and on `PATH`. To use another copy, set `CODEX_CLI_PATH` to its full path.
-
-## Tests
+### Tests
 
 ```powershell
 cargo test --locked
 ```
 
-The optional integration test writes and deletes a test entry in Windows Credential Manager.
+<details>
+<summary>Optional Windows Credential Manager test</summary>
+
+This integration test writes and deletes a test entry in Windows Credential Manager.
 
 ```powershell
 cargo test --locked live_windows_credential_manager_roundtrip -- --ignored --nocapture
 ```
+
+</details>
 
 ## License
 
