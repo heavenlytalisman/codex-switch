@@ -4081,14 +4081,43 @@ mod v2 {
     }
 
     pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+        paint_icon_rotated(painter, rect, icon, color, 0.0);
+    }
+
+    pub fn paint_icon_rotated(
+        painter: &egui::Painter,
+        rect: Rect,
+        icon: Icon,
+        color: Color32,
+        angle_rad: f32,
+    ) {
         let (grid, sw, d) = icon.spec();
         let sx = rect.width() / grid;
         let sy = rect.height() / grid;
+        let center = rect.center();
+        let (sin_a, cos_a) = if angle_rad.abs() > 1e-4 {
+            angle_rad.sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
         let subpaths = parse_svg_subpaths(d);
         for (pts, closed) in subpaths {
             let mapped: Vec<Pos2> = pts
                 .into_iter()
-                .map(|p| Pos2::new(rect.min.x + p.x * sx, rect.min.y + p.y * sy))
+                .map(|p| {
+                    let x = rect.min.x + p.x * sx;
+                    let y = rect.min.y + p.y * sy;
+                    if angle_rad.abs() > 1e-4 {
+                        let dx = x - center.x;
+                        let dy = y - center.y;
+                        Pos2::new(
+                            center.x + dx * cos_a - dy * sin_a,
+                            center.y + dx * sin_a + dy * cos_a,
+                        )
+                    } else {
+                        Pos2::new(x, y)
+                    }
+                })
                 .collect();
             if sw <= 0.0 {
                 let mesh = triangulate_ear_clip(&mapped, color);
@@ -4101,6 +4130,73 @@ mod v2 {
                     painter.add(egui::Shape::line(mapped, stroke));
                 }
             }
+        }
+    }
+
+    pub fn paint_shimmer_usage_rows(
+        ui: &egui::Ui,
+        instant: bool,
+        x_start: f32,
+        y: f32,
+        content_right: f32,
+        compact: bool,
+    ) {
+        let painter = ui.painter();
+        let time = if instant || anim_duration(1.0) == 0.0 {
+            0.0_f32
+        } else {
+            ui.ctx().input(|i| i.time as f32)
+        };
+        let reset_w = if compact { 114.0 } else { 120.0 };
+        let pct_right = content_right - reset_w - 8.0;
+        let track_x = x_start + 30.0;
+        let track_w = (pct_right - 64.0 - 8.0 - track_x).max(60.0);
+
+        for (row_idx, lbl) in ["5h", "7d"].iter().enumerate() {
+            let ry = y + row_idx as f32 * 22.0;
+            painter.text(
+                Pos2::new(x_start, ry + 1.0),
+                egui::Align2::LEFT_TOP,
+                *lbl,
+                font_semibold(13.0),
+                META,
+            );
+            let track_rect = Rect::from_min_size(Pos2::new(track_x, ry + 7.0), Vec2::new(track_w, 6.0));
+            painter.rect_filled(track_rect, CornerRadius::same(3), TRACK);
+
+            if !instant && anim_duration(1.0) > 0.0 {
+                // Smooth sweeping highlight wave (1.3s cycle, staggered per row)
+                let phase = ((time * 0.78 - row_idx as f32 * 0.16).rem_euclid(1.0)) * 1.6 - 0.3;
+                let wave_w = (track_w * 0.38).max(28.0);
+                let wave_x0 = (track_rect.min.x + phase * track_w).max(track_rect.min.x);
+                let wave_x1 = (track_rect.min.x + phase * track_w + wave_w).min(track_rect.max.x);
+                if wave_x1 > wave_x0 + 1.0 {
+                    let wave_rect = Rect::from_min_max(
+                        Pos2::new(wave_x0, track_rect.min.y),
+                        Pos2::new(wave_x1, track_rect.max.y),
+                    );
+                    let glow = lerp_color(TRACK, FIELD_EDGE, 0.75);
+                    painter.rect_filled(wave_rect, CornerRadius::same(3), glow);
+                }
+            }
+
+            // Subtle placeholder pills on right side
+            let pill_col = if !instant && anim_duration(1.0) > 0.0 {
+                let pulse = ((time * 3.2 + row_idx as f32 * 0.8).sin() * 0.5 + 0.5) * 0.45;
+                lerp_color(TRACK, HOVER, pulse)
+            } else {
+                TRACK
+            };
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(pct_right - 46.0, ry + 5.0), Vec2::new(46.0, 8.0)),
+                CornerRadius::same(4),
+                pill_col,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(content_right - 78.0, ry + 5.0), Vec2::new(78.0, 8.0)),
+                CornerRadius::same(4),
+                pill_col,
+            );
         }
     }
 
@@ -5132,7 +5228,11 @@ impl eframe::App for CodexSwitchApp {
             if has_pending || is_switching || self.refreshing || self.login_cancel.is_some() {
                 #[cfg(windows)]
                 self.tick_pending();
-                ctx.request_repaint_after(Duration::from_millis(200));
+                if v2::anim_duration(1.0) > 0.0 {
+                    ctx.request_repaint(); // smooth 60fps for spinners & shimmer waves
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
             } else {
                 if self.last_poll.elapsed() >= Duration::from_secs(2) {
                     self.poll_processes();
@@ -5315,6 +5415,12 @@ impl eframe::App for CodexSwitchApp {
             };
         }
 
+        let spin_angle = if !self.preview_mode && v2::anim_duration(1.0) > 0.0 {
+            (ctx.input(|i| i.time) as f32) * std::f32::consts::TAU * 1.15
+        } else {
+            0.0
+        };
+
         // --- Fixed Footer ---
         let mut clicked_refresh = false;
         let mut clicked_cancel_switch = false;
@@ -5364,11 +5470,12 @@ impl eframe::App for CodexSwitchApp {
                 // 2. Active switching busy state (01-switch-2)
                 if let Some(target_id) = &switching_target {
                     let target_lbl = self.display_label(target_id);
-                    v2::paint_icon(
+                    v2::paint_icon_rotated(
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                         v2::Icon::Restart,
                         v2::INK,
+                        -spin_angle,
                     );
                     p.text(
                         Pos2::new(left + 23.0, cy - 9.0),
@@ -5697,11 +5804,12 @@ impl eframe::App for CodexSwitchApp {
                     v2::font_semibold(13.0),
                     rcol,
                 );
-                v2::paint_icon(
+                v2::paint_icon_rotated(
                     p,
                     Rect::from_min_size(Pos2::new(right - 25.0, cy - 9.0), Vec2::splat(18.0)),
                     v2::Icon::Refresh,
-                    rcol,
+                    if self.refreshing { v2::ACCENT } else { rcol },
+                    if self.refreshing { spin_angle } else { 0.0 },
                 );
                 if resp.clicked() {
                     clicked_refresh = true;
@@ -6927,19 +7035,30 @@ impl eframe::App for CodexSwitchApp {
                                                 );
                                             }
                                         } else if self.refreshing {
-                                            v2::paint_icon(
-                                                ui.painter(),
-                                                Rect::from_min_size(Pos2::new(x_left, u_y + 10.0), Vec2::splat(16.0)),
-                                                v2::Icon::Refresh,
-                                                v2::META,
-                                            );
-                                            ui.painter().text(
-                                                Pos2::new(x_left + 22.0, u_y + 9.0),
-                                                egui::Align2::LEFT_TOP,
-                                                "Fetching usage\u{2026}",
-                                                v2::font_regular(13.0),
-                                                v2::META,
-                                            );
+                                            if self.preview_mode {
+                                                v2::paint_icon(
+                                                    ui.painter(),
+                                                    Rect::from_min_size(Pos2::new(x_left, u_y + 10.0), Vec2::splat(16.0)),
+                                                    v2::Icon::Refresh,
+                                                    v2::META,
+                                                );
+                                                ui.painter().text(
+                                                    Pos2::new(x_left + 22.0, u_y + 9.0),
+                                                    egui::Align2::LEFT_TOP,
+                                                    "Fetching usage\u{2026}",
+                                                    v2::font_regular(13.0),
+                                                    v2::META,
+                                                );
+                                            } else {
+                                                v2::paint_shimmer_usage_rows(
+                                                    ui,
+                                                    self.preview_mode,
+                                                    x_left,
+                                                    u_y,
+                                                    x_right,
+                                                    compact,
+                                                );
+                                            }
                                         }
 
                                         // Metadata line (dropped in compact recovery mode)
