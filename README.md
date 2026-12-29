@@ -13,6 +13,7 @@
   <a href="https://github.com/heavenlytalisman/codex-switch/releases/latest"><strong>Download for Windows</strong></a> ·
   <a href="#switch-accounts">Quick start</a> ·
   <a href="#settings">Settings</a> ·
+  <a href="#light-and-dark-themes">Themes</a> ·
   <a href="#build-for-windows">Build from source</a>
 </p>
 
@@ -82,9 +83,19 @@ Select the gear on **Accounts** to open Settings. Changes save automatically. [V
 
 Turn on **Start minimized to tray** to launch without opening the window. Turning off **Show system tray icon** disables both window options and alerts while preserving your choices.
 
+### Light and dark themes
+
+In **Settings → Theme**, choose **Light** or **Dark** to keep a fixed appearance, or **System** to follow Windows. Codex Switch starts in **Dark** by default.
+
+<p align="center">
+  <img src="assets/readme/accounts-light.png" width="365" alt="Light theme with dark text and green usage bars on a white Accounts panel">
+  &nbsp;
+  <img src="assets/readme/accounts.png" width="365" alt="Dark theme with light text and mint usage bars on a charcoal Accounts panel">
+</p>
+
 ### Appearance and shortcuts
 
-Choose **System** to follow Windows, **Dark** (default) or **Light**. For smaller screens, set **Interface scale** to 80%, 85% or 90% instead of 100%. You can also resize the window from 450 × 560 down to 380 × 360. In **Add account**, both actions stay visible while you scroll the fields.
+For smaller screens, set **Interface scale** to 80%, 85% or 90% instead of 100%. You can also resize the window from 450 × 560 down to 380 × 360. In **Add account**, both actions stay visible while you scroll the fields.
 
 <p align="center">
   <img src="assets/readme/appearance.png" width="450" alt="Theme and interface scale controls with Dark and 100% selected. Smaller sizes are 80%, 85% and 90%.">
