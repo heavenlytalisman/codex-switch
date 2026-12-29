@@ -2811,6 +2811,8 @@ struct CodexSwitchApp {
     editing_note: Option<(String, String)>,
     confirm_delete: Option<String>,
     footer_banner: Option<FooterBanner>,
+    pending_focus_id: Option<egui::Id>,
+    tooltip_dismissed: Option<egui::Id>,
     preview_mode: bool,
     preview_switching_target: Option<String>,
     preview_focus_switch: Option<String>,
@@ -2868,6 +2870,8 @@ impl CodexSwitchApp {
             editing_note: None,
             confirm_delete: None,
             footer_banner: None,
+            pending_focus_id: None,
+            tooltip_dismissed: None,
             preview_mode: false,
             preview_switching_target: None,
             preview_focus_switch: None,
@@ -3574,6 +3578,7 @@ mod v2 {
     pub const SHELL: Color32 = Color32::from_rgb(0x24, 0x25, 0x27);
     pub const SHEET: Color32 = Color32::from_rgb(0x30, 0x31, 0x34);
     pub const LINE: Color32 = Color32::from_rgb(0x45, 0x46, 0x49);
+    pub const EDGE: Color32 = Color32::from_rgb(0x51, 0x52, 0x55);
     pub const INK: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF6);
     pub const BODY: Color32 = Color32::from_rgb(0xC7, 0xC9, 0xCE);
     pub const META: Color32 = Color32::from_rgb(0xAA, 0xAD, 0xB5);
@@ -4151,7 +4156,12 @@ mod v2 {
             paint_focus_ring(painter, rect, radius);
         }
 
-        let font = font_semibold(14.0);
+        let font_size = if rect.width() < 165.0 && label.len() > 14 {
+            12.5
+        } else {
+            14.0
+        };
+        let font = font_semibold(font_size);
         let galley = if !label.is_empty() {
             Some(painter.layout_no_wrap(label.to_string(), font, fg))
         } else {
@@ -4272,6 +4282,8 @@ mod v2 {
         text: &str,
         font: FontId,
         color: Color32,
+        sheet_bounds: Rect,
+        dismissed: &mut Option<egui::Id>,
     ) -> f32 {
         let painter = ui.painter();
         let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
@@ -4295,9 +4307,50 @@ mod v2 {
         let g = painter.layout_no_wrap(final_str, font, color);
         let size = g.size();
         painter.galley(pos, g, color);
-        let hover_rect = Rect::from_min_size(pos, size);
-        ui.interact(hover_rect, ui.make_persistent_id((text, pos.x as i32, pos.y as i32)), egui::Sense::hover())
-            .on_hover_text(text);
+        let hit_rect = Rect::from_min_size(pos, size);
+        let id = ui.make_persistent_id(("trunc", text, pos.x as i32, pos.y as i32));
+        let resp = ui.interact(hit_rect, id, egui::Sense::focusable_noninteractive());
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                hit_rect.expand(2.0),
+                CornerRadius::same(5),
+                Stroke::new(2.0_f32, ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                *dismissed = Some(id);
+            }
+        } else if *dismissed == Some(id) && !resp.hovered() {
+            *dismissed = None;
+        }
+        let show_tip = (resp.hovered() || resp.has_focus()) && *dismissed != Some(id);
+        if show_tip {
+            // Paint V2 tooltip surface on foreground layer: shell fill, 1pt edge border, r=8, 10x8 pad
+            let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("v2_tooltip_layer"),
+            ));
+            let max_tip_w = (sheet_bounds.width() - 32.0).max(160.0);
+            let tip_galley = fg.layout(text.to_string(), font_regular(13.0), INK, max_tip_w - 20.0);
+            let tip_w = tip_galley.size().x + 20.0;
+            let tip_h = tip_galley.size().y + 16.0;
+            let tip_x = pos.x.min(sheet_bounds.max.x - 16.0 - tip_w).max(sheet_bounds.min.x + 16.0);
+            let above_y = pos.y - tip_h - 8.0;
+            let tip_y = if above_y >= sheet_bounds.min.y + 6.0 {
+                above_y
+            } else {
+                hit_rect.max.y + 8.0
+            };
+            let tip_rect = Rect::from_min_size(Pos2::new(tip_x, tip_y), Vec2::new(tip_w, tip_h));
+            fg.rect_filled(tip_rect, CornerRadius::same(8), SHELL);
+            fg.rect_stroke(
+                tip_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0_f32, EDGE),
+                egui::StrokeKind::Inside,
+            );
+            fg.galley(Pos2::new(tip_rect.min.x + 10.0, tip_rect.min.y + 8.0), tip_galley, INK);
+        }
         size.x
     }
 
@@ -4736,6 +4789,82 @@ impl CodexSwitchApp {
                 codex_desktop_running = false;
                 codex_running = true;
             }
+            "11-workspaces-1" | "11-workspaces-2" => {
+                let mut p_team = studio.clone();
+                p_team.name = "mira-team".to_string();
+                p_team.label = "Personal".to_string();
+                p_team.info.email = Some("mira@example.com".to_string());
+                let mut p_plus = personal.clone();
+                p_plus.name = "mira".to_string();
+                p_plus.label = "Personal".to_string();
+                p_plus.info.email = Some("mira@example.com".to_string());
+                profiles = vec![p_team, p_plus, research.clone()];
+                if let Some(u) = usage_map.get("studio").cloned() {
+                    usage_map.insert("mira-team".to_string(), u);
+                }
+                if let Some(u) = usage_map.get("personal").cloned() {
+                    usage_map.insert("mira".to_string(), u);
+                }
+                if let Some(s) = sub_map.get("studio").cloned() {
+                    sub_map.insert("mira-team".to_string(), s);
+                }
+                if let Some(s) = sub_map.get("personal").cloned() {
+                    sub_map.insert("mira".to_string(), s);
+                }
+                active_profile = Some("mira".to_string());
+                if screen == "11-workspaces-2" {
+                    mode = UiMode::Manage;
+                    confirm_delete = Some("mira-team".to_string());
+                }
+            }
+            "11-workspaces-3" => {
+                codex_desktop_running = false;
+                codex_running = false;
+                if let Some(u) = usage_map.get_mut("studio") {
+                    u.five_hour_remaining_pct = None;
+                    u.five_hour_resets_at = None;
+                    u.credit_balance = Some("Unlimited".to_string());
+                }
+            }
+            "14-add-feedback-1" => {
+                let mut p_team = studio.clone();
+                p_team.name = "mira-team".to_string();
+                p_team.label = "Personal".to_string();
+                profiles.insert(0, p_team);
+                mode = UiMode::AddAccount {
+                    name_input: "mira-team".to_string(),
+                    label_input: "Research".to_string(),
+                    note_input: "Model experiments".to_string(),
+                    browser_login_active: false,
+                    login_error: None,
+                };
+            }
+            "14-add-feedback-2" => {
+                mode = UiMode::AddAccount {
+                    name_input: "lab/work".to_string(),
+                    label_input: "Research".to_string(),
+                    note_input: "Model experiments".to_string(),
+                    browser_login_active: false,
+                    login_error: None,
+                };
+            }
+            "15-overflow-1" => {
+                let mut long_p = research.clone();
+                long_p.name = "intl-design".to_string();
+                long_p.label = "International design systems research".to_string();
+                long_p.info.email = Some("mira.thompson+research@northwind.example".to_string());
+                profiles.insert(1, long_p);
+                let mut extra = personal.clone();
+                extra.name = "sandbox".to_string();
+                extra.label = "Sandbox".to_string();
+                profiles.push(extra);
+                if let Some(u) = usage_map.get("research").cloned() {
+                    usage_map.insert("intl-design".to_string(), u);
+                }
+                if let Some(u) = usage_map.get("personal").cloned() {
+                    usage_map.insert("sandbox".to_string(), u);
+                }
+            }
             _ => {}
         }
 
@@ -4760,6 +4889,8 @@ impl CodexSwitchApp {
             editing_note,
             confirm_delete,
             footer_banner,
+            pending_focus_id: None,
+            tooltip_dismissed: None,
             preview_mode: true,
             preview_switching_target,
             preview_focus_switch,
@@ -4794,6 +4925,11 @@ impl CodexSwitchApp {
 
 impl eframe::App for CodexSwitchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Apply deferred keyboard focus restoration (Board 18)
+        if let Some(fid) = self.pending_focus_id.take() {
+            ctx.memory_mut(|m| m.request_focus(fid));
+        }
+
         // Handle automated screenshot capture for visual parity verification
         if let Some(out_path) = self.capture_path.clone() {
             let mut captured = false;
@@ -5606,6 +5742,9 @@ impl eframe::App for CodexSwitchApp {
                                     let bg = if tray_on { v2::HOVER } else { v2::DISABLED };
                                     ui.painter().rect_filled(sr, CornerRadius::same(8), bg);
                                 }
+                                if tray_on && resp.has_focus() {
+                                    v2::paint_focus_ring(ui.painter(), sr, 8);
+                                }
                                 let tc = if !tray_on {
                                     v2::META
                                 } else if sel {
@@ -5681,27 +5820,98 @@ impl eframe::App for CodexSwitchApp {
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
                                         let inner_w = ui.available_width();
+                                        let trimmed_id = name_input.trim();
+                                        let matching_existing = if !trimmed_id.is_empty() {
+                                            self.profiles
+                                                .iter()
+                                                .find(|p| p.name.eq_ignore_ascii_case(trimmed_id))
+                                                .cloned()
+                                        } else {
+                                            None
+                                        };
+                                        let invalid_id_err = if !trimmed_id.is_empty() {
+                                            validate_profile_name(trimmed_id).err()
+                                        } else {
+                                            None
+                                        };
 
-                                        let draw_field = |ui: &mut egui::Ui, lbl: &str, val: &mut String, enabled: bool| {
+                                        let draw_field = |ui: &mut egui::Ui,
+                                                          lbl: &str,
+                                                          val: &mut String,
+                                                          enabled: bool,
+                                                          border_override: Option<Color32>| {
                                             ui.label(v2::rt_semi(lbl, 14.0, v2::BODY));
                                             ui.add_space(if compact { 4.0 } else { 6.0 });
-                                            ui.add_enabled(
-                                                enabled,
-                                                egui::TextEdit::singleline(val)
-                                                    .font(v2::font_regular(14.0))
-                                                    .margin(egui::Margin::symmetric(12, if compact { 6 } else { 9 }))
-                                                    .desired_width(inner_w),
-                                            );
+                                            ui.scope(|ui| {
+                                                if let Some(col) = border_override {
+                                                    ui.visuals_mut().widgets.inactive.bg_stroke =
+                                                        egui::Stroke::new(1.0_f32, col);
+                                                    ui.visuals_mut().widgets.hovered.bg_stroke =
+                                                        egui::Stroke::new(1.0_f32, col);
+                                                    ui.visuals_mut().widgets.active.bg_stroke =
+                                                        egui::Stroke::new(1.0_f32, col);
+                                                }
+                                                ui.add_enabled(
+                                                    enabled,
+                                                    egui::TextEdit::singleline(val)
+                                                        .font(v2::font_regular(14.0))
+                                                        .margin(egui::Margin::symmetric(
+                                                            12,
+                                                            if compact { 6 } else { 9 },
+                                                        ))
+                                                        .desired_width(inner_w),
+                                                );
+                                            });
                                             ui.add_space(if compact { 8.0 } else { 14.0 });
                                         };
 
-                                        draw_field(ui, "Profile ID (optional)", &mut name_input, !browser_login_active);
-                                        draw_field(ui, "Display name (optional)", &mut label_input, !browser_login_active);
-                                        draw_field(ui, "Note (optional)", &mut note_input, !browser_login_active);
+                                        let id_border = if invalid_id_err.is_some() {
+                                            Some(v2::LOW)
+                                        } else if matching_existing.is_some() {
+                                            Some(v2::WARN)
+                                        } else {
+                                            None
+                                        };
+                                        draw_field(ui, "Profile ID (optional)", &mut name_input, !browser_login_active, id_border);
+                                        draw_field(ui, "Display name (optional)", &mut label_input, !browser_login_active, None);
+                                        draw_field(ui, "Note (optional)", &mut note_input, !browser_login_active, None);
 
                                         ui.add_space(if compact { 4.0 } else { 12.0 });
                                         if let Some(err) = &login_error {
-                                            ui.label(v2::rt_reg(err, 14.0, v2::LOW));
+                                            ui.horizontal(|ui| {
+                                                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::LOW);
+                                                ui.label(v2::rt_semi(err, 13.5, v2::LOW));
+                                            });
+                                        } else if let Some(err) = invalid_id_err {
+                                            ui.horizontal(|ui| {
+                                                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::LOW);
+                                                ui.label(v2::rt_semi("Invalid profile ID", 13.5, v2::LOW));
+                                            });
+                                            ui.add_space(3.0);
+                                            ui.label(v2::rt_reg(format!("{err}. Your entries are still here."), 13.0, v2::BODY));
+                                        } else if let Some(existing) = &matching_existing {
+                                            ui.horizontal(|ui| {
+                                                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::WARN);
+                                                ui.label(v2::rt_semi("This will replace a saved login", 13.5, v2::WARN));
+                                            });
+                                            ui.add_space(3.0);
+                                            let plan_s = existing
+                                                .info
+                                                .plan
+                                                .as_deref()
+                                                .map(|p| format!(" ({p})"))
+                                                .unwrap_or_default();
+                                            ui.label(v2::rt_reg(
+                                                format!(
+                                                    "Profile ID {} belongs to {}{plan_s}. Use another ID to save a separate login.",
+                                                    existing.name, existing.label
+                                                ),
+                                                13.0,
+                                                v2::BODY,
+                                            ));
                                         } else if browser_login_active {
                                             ui.label(v2::rt_reg(
                                                 "Complete sign-in in your browser. Codex stays open and the new login saves automatically.",
@@ -5733,13 +5943,13 @@ impl eframe::App for CodexSwitchApp {
                                         let half = (field_w - 8.0) / 2.0;
                                         let r1 = Rect::from_min_size(row_r.min, Vec2::new(half, 38.0));
                                         let r2 = Rect::from_min_size(Pos2::new(row_r.min.x + half + 8.0, row_r.min.y), Vec2::new(half, 38.0));
-                                        let primary_lbl = if login_error.is_some() { "Try again" } else { "Browser sign-in" };
-                                        if v2::button_at(ui, r1, "add_browser", primary_lbl, Some((v2::Icon::Browser, 15.0)), v2::BtnStyle::Primary, !is_switching, 10, false).clicked() {
+                                        let primary_lbl = if login_error.is_some() { "Try browser again" } else { "Sign in with browser" };
+                                        if v2::button_at(ui, r1, "add_browser", primary_lbl, Some((v2::Icon::Browser, 14.0)), v2::BtnStyle::Primary, !is_switching, 10, false).clicked() {
                                             browser_login_active = true;
                                             login_error = None;
                                             start_browser = true;
                                         }
-                                        if v2::button_at(ui, r2, "add_save_live", "Save current", None, v2::BtnStyle::Secondary, !is_switching, 10, false).clicked() {
+                                        if v2::button_at(ui, r2, "add_save_live", "Save current login", None, v2::BtnStyle::Secondary, !is_switching, 10, false).clicked() {
                                             save_live = true;
                                         }
                                     } else {
@@ -6022,11 +6232,17 @@ impl eframe::App for CodexSwitchApp {
                 let mut cancel_confirm_delete = false;
                 let mut move_action: Option<(String, isize)> = None;
 
+                let any_row_expanded =
+                    self.renaming.is_some() || self.editing_note.is_some() || self.confirm_delete.is_some();
+
+                let mut focus_after_action: Option<egui::Id> = None;
+
                 egui::Frame::new()
                     .fill(v2::SHEET)
                     .corner_radius(CornerRadius::same(15))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
+                        let sheet_bounds = ui.max_rect();
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -6055,6 +6271,8 @@ impl eframe::App for CodexSwitchApp {
                                     let row_h = if in_manage {
                                         if is_renaming || is_editing_note || is_confirming {
                                             186.0
+                                        } else if any_row_expanded {
+                                            128.0
                                         } else if idx == 0 {
                                             148.0
                                         } else {
@@ -6118,6 +6336,8 @@ impl eframe::App for CodexSwitchApp {
                                         &profile.label,
                                         v2::font_semibold(16.0),
                                         v2::INK,
+                                        sheet_bounds,
+                                        &mut self.tooltip_dismissed,
                                     );
                                     if let Some(pl) = plan_text {
                                         ui.painter().text(
@@ -6146,6 +6366,8 @@ impl eframe::App for CodexSwitchApp {
                                         &secondary_line,
                                         v2::font_regular(13.0),
                                         v2::BODY,
+                                        sheet_bounds,
+                                        &mut self.tooltip_dismissed,
                                     );
 
                                     // --- MANAGE MODE ROW ---
@@ -6278,8 +6500,8 @@ impl eframe::App for CodexSwitchApp {
                                                 delete_target = Some(profile.name.clone());
                                             }
                                         } else {
-                                            // Middle line: Active or Note
-                                            let mid_y = y_top + 69.0;
+                                            // Middle line: Active or Note (tighter spacing on 128pt sibling rows)
+                                            let mid_y = y_top + if any_row_expanded { 59.0 } else { 69.0 };
                                             if is_active {
                                                 v2::paint_icon(
                                                     ui.painter(),
@@ -6308,11 +6530,13 @@ impl eframe::App for CodexSwitchApp {
                                                     &profile.note,
                                                     v2::font_regular(13.0),
                                                     v2::BODY,
+                                                    sheet_bounds,
+                                                    &mut self.tooltip_dismissed,
                                                 );
                                             }
 
                                             // Action row: Rename, Note, Delete
-                                            let act_y = y_top + 104.0;
+                                            let act_y = y_top + if any_row_expanded { 84.0 } else { 104.0 };
                                             let r_ren = Rect::from_min_size(Pos2::new(x_left, act_y), Vec2::new(78.0, 32.0));
                                             let r_not = Rect::from_min_size(Pos2::new(x_left + 90.0, act_y), Vec2::new(66.0, 32.0));
                                             let r_del = Rect::from_min_size(Pos2::new(x_left + 168.0, act_y), Vec2::new(72.0, 32.0));
@@ -6330,18 +6554,19 @@ impl eframe::App for CodexSwitchApp {
                                         // --- NORMAL ACCOUNTS ROW ---
                                         let act_rect = Rect::from_min_size(Pos2::new(x_right - 76.0, av_y), Vec2::new(76.0, 32.0));
                                         if is_active {
+                                            let active_col = v2::lerp_color(v2::BODY, v2::ACCENT, active_t);
                                             v2::paint_icon(
                                                 ui.painter(),
                                                 Rect::from_min_size(Pos2::new(act_rect.min.x + 8.0, av_y + 8.0), Vec2::splat(16.0)),
                                                 v2::Icon::Tick,
-                                                v2::ACCENT,
+                                                active_col,
                                             );
                                             ui.painter().text(
                                                 Pos2::new(act_rect.min.x + 28.0, av_y + 6.5),
                                                 egui::Align2::LEFT_TOP,
                                                 "Active",
                                                 v2::font_semibold(14.0),
-                                                v2::ACCENT,
+                                                active_col,
                                             );
                                         } else if is_waiting {
                                             let w_rect = Rect::from_min_size(Pos2::new(x_right - 80.0, av_y), Vec2::new(80.0, 32.0));
@@ -6484,6 +6709,8 @@ impl eframe::App for CodexSwitchApp {
                                                     txt,
                                                     v2::font_regular(12.0),
                                                     *col,
+                                                    sheet_bounds,
+                                                    &mut self.tooltip_dismissed,
                                                 );
                                                 mx += w_used;
                                             }
@@ -6536,9 +6763,12 @@ impl eframe::App for CodexSwitchApp {
                         self.reload_profiles();
                     }
                     self.renaming = None;
+                    focus_after_action = Some(ui.make_persistent_id(("m_ren", &name)));
                     self.footer_banner = Some(FooterBanner::Success("Name updated".to_string()));
                 } else if cancel_rename {
-                    self.renaming = None;
+                    if let Some((name, _)) = self.renaming.take() {
+                        focus_after_action = Some(ui.make_persistent_id(("m_ren", &name)));
+                    }
                 }
                 if let Some((name, new_note)) = save_note {
                     if new_note.is_empty() {
@@ -6551,9 +6781,12 @@ impl eframe::App for CodexSwitchApp {
                         self.reload_profiles();
                     }
                     self.editing_note = None;
+                    focus_after_action = Some(ui.make_persistent_id(("m_not", &name)));
                     self.footer_banner = Some(FooterBanner::Success("Note updated".to_string()));
                 } else if cancel_note {
-                    self.editing_note = None;
+                    if let Some((name, _)) = self.editing_note.take() {
+                        focus_after_action = Some(ui.make_persistent_id(("m_not", &name)));
+                    }
                 }
 
                 if !self.preview_mode {
@@ -6563,8 +6796,27 @@ impl eframe::App for CodexSwitchApp {
                     }
                     #[cfg(windows)]
                     if let Some(target) = delete_target {
+                        let del_idx = self.profiles.iter().position(|p| p.name == target);
                         self.delete_profile(&target);
+                        if self.profiles.is_empty() {
+                            self.mode = UiMode::Normal;
+                            focus_after_action = Some(ui.make_persistent_id(
+                                if self.live_info.has_credentials {
+                                    "empty_save_current"
+                                } else {
+                                    "empty_add_first"
+                                },
+                            ));
+                        } else if let Some(i) = del_idx {
+                            let next_idx = i.min(self.profiles.len() - 1);
+                            let next_name = self.profiles[next_idx].name.clone();
+                            focus_after_action = Some(ui.make_persistent_id(("m_ren", &next_name)));
+                        }
                     }
+                }
+
+                if let Some(fid) = focus_after_action {
+                    self.pending_focus_id = Some(fid);
                 }
             });
     }
