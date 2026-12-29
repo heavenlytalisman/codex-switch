@@ -1,15 +1,17 @@
 # codex-switch
 
-Lightweight, 100% offline Windows desktop profile switcher for OpenAI / ChatGPT Codex accounts, written in single-file Rust + `eframe`.
+Lightweight, zero-bloat Windows desktop profile switcher for OpenAI / ChatGPT Codex accounts, written in single-file Rust + `eframe` (no extra crate dependencies).
 
 ## Features
 
-- **1-click account switching**: snapshots the active account, gracefully closes running Codex windows (`WM_CLOSE`), swaps live `auth.json` + isolated sessions, and relaunches Codex with restored window bounds (plus Cancel and rollback on launch failure).
-- **Zero-network & DPAPI-encrypted**: never makes network calls or stores plaintext token backups on disk. All saved snapshots live in **Windows Credential Manager** under `codex-switch:<profile>` (automatically chunked to handle JWT blobs over the 2,560-byte Win32 limit) with `write_volatile` memory zeroization on `Drop`.
-- **Isolated per-profile sessions**: swaps `sessions/`, `archived_sessions/`, and `session_index.jsonl` per profile under `%LOCALAPPDATA%\codex-switch\profiles\<profile>\` while keeping shared `config.toml`, skills, and plugins intact.
-- **Account metadata**: flat zero-crate parser extracts email and ChatGPT plan badge (`Pro`, `Plus`, `Team`, `Free`, `API Key`) from the saved snapshot, plus custom labels (`labels.txt`) and relative last-used timestamps.
-- **Single-instance & crash resilient**: Win32 mutex (`Local\codex-switch-single-instance`) focuses the existing window on relaunch; `active.txt` ensures live logins are re-snapshotted on restart.
-- **Manage mode**: inline rename (`Enter` to save, `Esc` to cancel) and delete with confirmation.
+- **1-click account switching**: snapshots the active account, closes running Codex windows (`WM_CLOSE` with 1s `TerminateProcess` fallback), swaps `auth.json` while keeping local `.codex\sessions` resumable, and relaunches Codex with restored window bounds (plus rollback on launch failure).
+- **Real 5h & 7d usage + reset times**: spawns the bundled `codex.exe app-server` in an isolated temporary `CODEX_HOME` over stdio JSON-RPC (`account/rateLimits/read`) to display exact 5-hour and 7-day remaining percentages, reset countdowns, banked reset credits, and credit balances, with manual refresh and optional 5-minute background polling.
+- **Isolated browser sign-in**: add new Codex accounts directly in your browser (`account/login/start`) without logging out or closing your running Codex Desktop window.
+- **Live subscription dates**: queries `chatgpt.com/backend-api/subscriptions` via native Win32 `WinHTTP` to show renewal, end, and past-due dates per account.
+- **Opt-in auto-consume reset credits**: automatically consumes expiring banked `codexRateLimits` reset credits within 10 minutes of expiry (`account/rateLimitResetCredit/consume`).
+- **System tray & low-quota alerts**: native Win32 `Shell_NotifyIconW` tray icon with live active quota tooltip, quick Refresh/Open/Quit menu, and configurable low-usage balloon notifications.
+- **DPAPI-encrypted credential storage**: stores every saved `auth.json` snapshot inside **Windows Credential Manager** under `codex-switch:<profile>` (automatically chunked for JWT blobs over 2,560 bytes), with `write_volatile` memory zeroization on `Drop`.
+- **Manage mode**: inline rename, custom notes (`notes.txt`), manual `↑`/`↓` reordering (`order.txt`), and delete with confirmation.
 
 ## Install (Windows)
 
