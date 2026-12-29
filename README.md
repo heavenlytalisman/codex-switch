@@ -19,12 +19,11 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="assets/readme/accounts-light.png">
-    <img src="assets/readme/accounts.png" width="405" alt="Studio is active with 14% left in its five-hour window. Personal has 86% left and Research has 64%.">
-  </picture>
+  <img src="assets/readme/accounts-light.png" width="47%" alt="Light theme showing Studio, Personal and Research with their remaining five-hour and weekly limits">
+  &nbsp;
+  <img src="assets/readme/accounts.png" width="47%" alt="Dark theme showing the same accounts, with Studio active and 14% left in its five-hour window">
   <br>
-  <sub>Sample accounts with five-hour and weekly limits</sub>
+  <sub>Sample accounts in light and dark mode</sub>
 </p>
 
 ## Quick start
@@ -103,12 +102,6 @@ Select the gear on **Accounts** to change [usage alerts](#usage-and-alerts), [tr
 ### Light and dark themes
 
 In **Settings → Theme**, choose **Light** or **Dark** to keep a fixed appearance, or **System** to follow Windows. Codex Switch starts in **Dark** by default.
-
-<p align="center">
-  <img src="assets/readme/accounts-light.png" width="365" alt="Light theme with dark text and green usage bars on a white Accounts panel">
-  &nbsp;
-  <img src="assets/readme/accounts.png" width="365" alt="Dark theme with light text and mint usage bars on a charcoal Accounts panel">
-</p>
 
 ### Appearance and shortcuts
 
