@@ -1690,6 +1690,7 @@ struct AppSettings {
     auto_reset: bool,
     low_alert_pct: u8, // 0 = off, else 10 / 20 / 30
     tray_enabled: bool,
+    ui_scale_pct: u8, // 80 / 85 / 90 / 100
 }
 
 impl Default for AppSettings {
@@ -1699,6 +1700,7 @@ impl Default for AppSettings {
             auto_reset: false,
             low_alert_pct: 20,
             tray_enabled: true,
+            ui_scale_pct: 100,
         }
     }
 }
@@ -1722,6 +1724,13 @@ impl AppSettings {
                         }
                     }
                     "tray_enabled" => s.tray_enabled = v.trim() == "1",
+                    "ui_scale_pct" => {
+                        if let Ok(n) = v.trim().parse::<u8>() {
+                            if (75..=125).contains(&n) {
+                                s.ui_scale_pct = n;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1734,11 +1743,12 @@ impl AppSettings {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\n",
+            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\nui_scale_pct={}\n",
             if self.auto_poll { 1 } else { 0 },
             if self.auto_reset { 1 } else { 0 },
             self.low_alert_pct,
             if self.tray_enabled { 1 } else { 0 },
+            self.ui_scale_pct,
         );
         let _ = fs::write(path, body);
     }
@@ -4930,6 +4940,37 @@ impl eframe::App for CodexSwitchApp {
             ctx.memory_mut(|m| m.request_focus(fid));
         }
 
+        // Apply user UI scale (with Ctrl - / = / 0 shortcuts) outside preview mode
+        if !self.preview_mode {
+            let mut scale_changed = false;
+            const STEPS: [u8; 4] = [80, 85, 90, 100];
+            ctx.input(|i| {
+                if i.modifiers.ctrl {
+                    if i.key_pressed(egui::Key::Minus) {
+                        if let Some(&prev) = STEPS.iter().rev().find(|&&s| s < self.settings.ui_scale_pct) {
+                            self.settings.ui_scale_pct = prev;
+                            scale_changed = true;
+                        }
+                    } else if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
+                        if let Some(&next) = STEPS.iter().find(|&&s| s > self.settings.ui_scale_pct) {
+                            self.settings.ui_scale_pct = next;
+                            scale_changed = true;
+                        }
+                    } else if i.key_pressed(egui::Key::Num0) && self.settings.ui_scale_pct != 100 {
+                        self.settings.ui_scale_pct = 100;
+                        scale_changed = true;
+                    }
+                }
+            });
+            if scale_changed {
+                self.settings.save(&self.paths.settings_file);
+            }
+            let target_zoom = self.settings.ui_scale_pct as f32 / 100.0;
+            if (ctx.zoom_factor() - target_zoom).abs() > 0.001 {
+                ctx.set_zoom_factor(target_zoom);
+            }
+        }
+
         // Handle automated screenshot capture for visual parity verification
         if let Some(out_path) = self.capture_path.clone() {
             let mut captured = false;
@@ -5773,6 +5814,66 @@ impl eframe::App for CodexSwitchApp {
                                 w - 32.0,
                             );
                             ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 193.0), desc4, v2::BODY);
+
+                            ui.add_space(16.0);
+
+                            // Card 3: Interface scale (height 140)
+                            let (c3, _) = ui.allocate_exact_size(Vec2::new(w, 140.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(c3, CornerRadius::same(15), v2::SHEET);
+                            p.text(
+                                Pos2::new(c3.min.x + 16.0, c3.min.y + 16.0),
+                                egui::Align2::LEFT_TOP,
+                                "Interface scale",
+                                v2::font_semibold(15.0),
+                                v2::INK,
+                            );
+                            let sc_outer = Rect::from_min_size(
+                                Pos2::new(c3.min.x + 16.0, c3.min.y + 47.0),
+                                Vec2::new(w - 32.0, 36.0),
+                            );
+                            p.rect_filled(sc_outer, CornerRadius::same(10), v2::FIELD);
+                            let sc_w = (sc_outer.width() - 18.0) / 4.0;
+                            for (i, (val, lbl)) in [(80u8, "80%"), (85, "85%"), (90, "90%"), (100, "100%")].iter().enumerate() {
+                                let sr = Rect::from_min_size(
+                                    Pos2::new(sc_outer.min.x + 3.0 + i as f32 * (sc_w + 4.0), sc_outer.min.y + 3.0),
+                                    Vec2::new(sc_w, 30.0),
+                                );
+                                let sel = self.settings.ui_scale_pct == *val;
+                                let resp = ui.interact(
+                                    sr,
+                                    ui.make_persistent_id(("seg_scale", val)),
+                                    egui::Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    self.settings.ui_scale_pct = *val;
+                                    changed = true;
+                                }
+                                if sel {
+                                    ui.painter().rect_filled(sr, CornerRadius::same(8), v2::HOVER);
+                                }
+                                if resp.has_focus() {
+                                    v2::paint_focus_ring(ui.painter(), sr, 8);
+                                }
+                                let tc = if sel { v2::INK } else { v2::BODY };
+                                let f = if sel { v2::font_semibold(14.0) } else { v2::font_regular(14.0) };
+                                let g = ui.painter().layout_no_wrap(lbl.to_string(), f, tc);
+                                ui.painter().galley(
+                                    Pos2::new(sr.center().x - g.size().x / 2.0, sr.center().y - g.size().y / 2.0 - 0.5),
+                                    g,
+                                    tc,
+                                );
+                            }
+                            let desc5 = ui.painter().layout(
+                                "Reduce interface size for smaller screens. You can also press Ctrl - / Ctrl + / Ctrl 0.".to_string(),
+                                v2::font_regular(13.0),
+                                v2::BODY,
+                                w - 32.0,
+                            );
+                            ui.painter().galley(Pos2::new(c3.min.x + 16.0, c3.min.y + 94.0), desc5, v2::BODY);
                         });
                     if changed && !self.preview_mode {
                         self.settings.save(&self.paths.settings_file);
