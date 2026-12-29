@@ -527,6 +527,36 @@ mod win32 {
             credentials: *mut *mut *mut CREDENTIALW,
         ) -> i32;
         fn CredFree(buffer: *mut core::ffi::c_void);
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut core::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    pub fn system_prefers_light_theme() -> bool {
+        const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF_isize; // 0x80000001
+        const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+        let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let val = to_wide("AppsUseLightTheme");
+        let mut data: u32 = 0;
+        let mut size: u32 = 4;
+        let res = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_DWORD,
+                ptr::null_mut(),
+                (&mut data as *mut u32) as *mut core::ffi::c_void,
+                &mut size,
+            )
+        };
+        res == 0 && data != 0
     }
 
     #[link(name = "kernel32")]
@@ -1705,6 +1735,48 @@ fn resolve_auto_profile_name(info: &AuthInfo, existing: &[ProfileEntry]) -> Stri
     format!("account-{}", now_unix_secs())
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => ThemeMode::System,
+            "light" => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        }
+    }
+
+    fn is_light(self) -> bool {
+        match self {
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+            ThemeMode::System => {
+                #[cfg(windows)]
+                {
+                    win32::system_prefers_light_theme()
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct AppSettings {
     auto_poll: bool,
@@ -1714,6 +1786,7 @@ struct AppSettings {
     close_to_tray: bool,
     start_minimized: bool,
     ui_scale_pct: u8, // 80 / 85 / 90 / 100
+    theme_mode: ThemeMode,
 }
 
 impl Default for AppSettings {
@@ -1726,6 +1799,7 @@ impl Default for AppSettings {
             close_to_tray: true,
             start_minimized: false,
             ui_scale_pct: 100,
+            theme_mode: ThemeMode::Dark,
         }
     }
 }
@@ -1758,6 +1832,7 @@ impl AppSettings {
                             }
                         }
                     }
+                    "theme" => s.theme_mode = ThemeMode::from_str(v),
                     _ => {}
                 }
             }
@@ -1770,7 +1845,7 @@ impl AppSettings {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\nclose_to_tray={}\nstart_minimized={}\nui_scale_pct={}\n",
+            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\nclose_to_tray={}\nstart_minimized={}\nui_scale_pct={}\ntheme={}\n",
             if self.auto_poll { 1 } else { 0 },
             if self.auto_reset { 1 } else { 0 },
             self.low_alert_pct,
@@ -1778,6 +1853,7 @@ impl AppSettings {
             if self.close_to_tray { 1 } else { 0 },
             if self.start_minimized { 1 } else { 0 },
             self.ui_scale_pct,
+            self.theme_mode.as_str(),
         );
         let _ = fs::write(path, body);
     }
@@ -2853,6 +2929,7 @@ struct CodexSwitchApp {
     pending_focus_id: Option<egui::Id>,
     tooltip_dismissed: Option<egui::Id>,
     quitting: bool,
+    applied_light_theme: Option<bool>,
     preview_mode: bool,
     preview_switching_target: Option<String>,
     preview_focus_switch: Option<String>,
@@ -2913,6 +2990,7 @@ impl CodexSwitchApp {
             pending_focus_id: None,
             tooltip_dismissed: None,
             quitting: false,
+            applied_light_theme: None,
             preview_mode: false,
             preview_switching_target: None,
             preview_focus_switch: None,
@@ -3614,28 +3692,96 @@ impl CodexSwitchApp {
 
 mod v2 {
     use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Vec2};
+    use std::cell::Cell;
 
-    // Dark palette (primary) from design/v2/reference.json
-    pub const SHELL: Color32 = Color32::from_rgb(0x24, 0x25, 0x27);
-    pub const SHEET: Color32 = Color32::from_rgb(0x30, 0x31, 0x34);
-    pub const LINE: Color32 = Color32::from_rgb(0x45, 0x46, 0x49);
-    pub const EDGE: Color32 = Color32::from_rgb(0x51, 0x52, 0x55);
-    pub const INK: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF6);
-    pub const BODY: Color32 = Color32::from_rgb(0xC7, 0xC9, 0xCE);
-    pub const META: Color32 = Color32::from_rgb(0xAA, 0xAD, 0xB5);
-    pub const ACCENT: Color32 = Color32::from_rgb(0x63, 0xE0, 0xB4);
-    pub const ACCENT_INK: Color32 = Color32::from_rgb(0x0B, 0x32, 0x27);
-    pub const BUTTON: Color32 = Color32::from_rgb(0x44, 0x45, 0x48);
-    pub const BUTTON_EDGE: Color32 = Color32::from_rgb(0x56, 0x57, 0x5A);
-    pub const HOVER: Color32 = Color32::from_rgb(0x55, 0x57, 0x5D);
-    pub const FIELD: Color32 = Color32::from_rgb(0x23, 0x24, 0x27);
-    pub const FIELD_EDGE: Color32 = Color32::from_rgb(0x78, 0x7B, 0x82);
-    pub const TRACK: Color32 = Color32::from_rgb(0x52, 0x54, 0x59);
-    pub const LOW: Color32 = Color32::from_rgb(0xFF, 0x91, 0x8A);
-    pub const WARN: Color32 = Color32::from_rgb(0xFF, 0xC2, 0x76);
-    pub const CRITICAL: Color32 = Color32::from_rgb(0x56, 0x2E, 0x30);
-    pub const DISABLED: Color32 = Color32::from_rgb(0x35, 0x36, 0x38);
-    pub const KNOB: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    #[derive(Copy, Clone)]
+    pub struct Palette {
+        pub shell: Color32,
+        pub sheet: Color32,
+        pub line: Color32,
+        pub edge: Color32,
+        pub ink: Color32,
+        pub body: Color32,
+        pub meta: Color32,
+        pub accent: Color32,
+        pub accent_hover: Color32,
+        pub accent_ink: Color32,
+        pub button: Color32,
+        pub button_edge: Color32,
+        pub hover: Color32,
+        pub field: Color32,
+        pub field_edge: Color32,
+        pub track: Color32,
+        pub low: Color32,
+        pub warn: Color32,
+        pub critical: Color32,
+        pub critical_hover: Color32,
+        pub disabled: Color32,
+        pub knob: Color32,
+    }
+
+    pub const DARK: Palette = Palette {
+        shell: Color32::from_rgb(0x24, 0x25, 0x27),
+        sheet: Color32::from_rgb(0x30, 0x31, 0x34),
+        line: Color32::from_rgb(0x45, 0x46, 0x49),
+        edge: Color32::from_rgb(0x51, 0x52, 0x55),
+        ink: Color32::from_rgb(0xF5, 0xF5, 0xF6),
+        body: Color32::from_rgb(0xC7, 0xC9, 0xCE),
+        meta: Color32::from_rgb(0xAA, 0xAD, 0xB5),
+        accent: Color32::from_rgb(0x63, 0xE0, 0xB4),
+        accent_hover: Color32::from_rgb(0x74, 0xE8, 0xBE),
+        accent_ink: Color32::from_rgb(0x0B, 0x32, 0x27),
+        button: Color32::from_rgb(0x44, 0x45, 0x48),
+        button_edge: Color32::from_rgb(0x56, 0x57, 0x5A),
+        hover: Color32::from_rgb(0x55, 0x57, 0x5D),
+        field: Color32::from_rgb(0x23, 0x24, 0x27),
+        field_edge: Color32::from_rgb(0x78, 0x7B, 0x82),
+        track: Color32::from_rgb(0x52, 0x54, 0x59),
+        low: Color32::from_rgb(0xFF, 0x91, 0x8A),
+        warn: Color32::from_rgb(0xFF, 0xC2, 0x76),
+        critical: Color32::from_rgb(0x56, 0x2E, 0x30),
+        critical_hover: Color32::from_rgb(0x68, 0x35, 0x38),
+        disabled: Color32::from_rgb(0x35, 0x36, 0x38),
+        knob: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    };
+
+    pub const LIGHT: Palette = Palette {
+        shell: Color32::from_rgb(0xF2, 0xF2, 0xF4),
+        sheet: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        line: Color32::from_rgb(0xE0, 0xE1, 0xE4),
+        edge: Color32::from_rgb(0xD3, 0xD4, 0xD8),
+        ink: Color32::from_rgb(0x1D, 0x1E, 0x20),
+        body: Color32::from_rgb(0x49, 0x4C, 0x52),
+        meta: Color32::from_rgb(0x62, 0x65, 0x6F),
+        accent: Color32::from_rgb(0x00, 0x6E, 0x52),
+        accent_hover: Color32::from_rgb(0x00, 0x5C, 0x44),
+        accent_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        button: Color32::from_rgb(0xF3, 0xF3, 0xF5),
+        button_edge: Color32::from_rgb(0xD9, 0xDA, 0xDF),
+        hover: Color32::from_rgb(0xE1, 0xE3, 0xE6),
+        field: Color32::from_rgb(0xF8, 0xF8, 0xF9),
+        field_edge: Color32::from_rgb(0x8C, 0x8E, 0x95),
+        track: Color32::from_rgb(0xE8, 0xEA, 0xED),
+        low: Color32::from_rgb(0xBA, 0x30, 0x2D),
+        warn: Color32::from_rgb(0x97, 0x54, 0x00),
+        critical: Color32::from_rgb(0xFC, 0xE9, 0xEA),
+        critical_hover: Color32::from_rgb(0xF7, 0xD7, 0xD9),
+        disabled: Color32::from_rgb(0xF0, 0xF1, 0xF2),
+        knob: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    };
+
+    thread_local! {
+        static ACTIVE_PALETTE: Cell<&'static Palette> = const { Cell::new(&DARK) };
+    }
+
+    pub fn set_light_mode(is_light: bool) {
+        ACTIVE_PALETTE.with(|p| p.set(if is_light { &LIGHT } else { &DARK }));
+    }
+
+    #[inline]
+    pub fn pal() -> &'static Palette {
+        ACTIVE_PALETTE.with(|p| p.get())
+    }
 
     pub fn semibold_family() -> FontFamily {
         FontFamily::Name("semibold".into())
@@ -3688,38 +3834,44 @@ mod v2 {
         ctx.set_fonts(fonts);
     }
 
-    pub fn apply_visuals(ctx: &egui::Context) {
+    pub fn apply_visuals(ctx: &egui::Context, is_light: bool) {
+        set_light_mode(is_light);
+        let c = pal();
         let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.scroll = egui::style::ScrollStyle::floating();
 
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = SHELL;
-        visuals.window_fill = SHELL;
-        visuals.extreme_bg_color = FIELD;
-        visuals.faint_bg_color = SHEET;
-        visuals.override_text_color = Some(INK);
-        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x63, 0xE0, 0xB4, 60);
-        visuals.selection.stroke = Stroke::new(1.5_f32, ACCENT);
-        visuals.text_cursor.stroke = Stroke::new(1.5_f32, ACCENT);
-        visuals.widgets.noninteractive.bg_fill = SHEET;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, BODY);
-        visuals.widgets.inactive.bg_fill = FIELD;
-        visuals.widgets.inactive.weak_bg_fill = FIELD;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_EDGE);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, INK);
+        let mut visuals = if is_light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
+        visuals.panel_fill = c.shell;
+        visuals.window_fill = c.shell;
+        visuals.extreme_bg_color = c.field;
+        visuals.faint_bg_color = c.sheet;
+        visuals.override_text_color = Some(c.ink);
+        visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(c.accent.r(), c.accent.g(), c.accent.b(), 60);
+        visuals.selection.stroke = Stroke::new(1.5_f32, c.accent);
+        visuals.text_cursor.stroke = Stroke::new(1.5_f32, c.accent);
+        visuals.widgets.noninteractive.bg_fill = c.sheet;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c.line);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, c.body);
+        visuals.widgets.inactive.bg_fill = c.field;
+        visuals.widgets.inactive.weak_bg_fill = c.field;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, c.field_edge);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, c.ink);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
-        visuals.widgets.hovered.bg_fill = FIELD;
-        visuals.widgets.hovered.weak_bg_fill = FIELD;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BODY);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, INK);
+        visuals.widgets.hovered.bg_fill = c.field;
+        visuals.widgets.hovered.weak_bg_fill = c.field;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, c.body);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, c.ink);
         visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
         visuals.widgets.hovered.expansion = 0.0_f32;
-        visuals.widgets.active.bg_fill = FIELD;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK);
+        visuals.widgets.active.bg_fill = c.field;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, c.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, c.ink);
         visuals.widgets.active.corner_radius = CornerRadius::same(9);
         visuals.widgets.active.expansion = 0.0_f32;
 
@@ -3764,21 +3916,21 @@ mod v2 {
 
     pub fn quota_color(pct: u8) -> Color32 {
         if pct <= 15 {
-            LOW
+            pal().low
         } else if pct <= 35 {
-            WARN
+            pal().warn
         } else {
-            ACCENT
+            pal().accent
         }
     }
 
     pub fn quota_text_color(pct: u8) -> Color32 {
         if pct <= 15 {
-            LOW
+            pal().low
         } else if pct <= 35 {
-            WARN
+            pal().warn
         } else {
-            INK
+            pal().ink
         }
     }
 
@@ -4159,10 +4311,10 @@ mod v2 {
                 egui::Align2::LEFT_TOP,
                 *lbl,
                 font_semibold(13.0),
-                META,
+                pal().meta,
             );
             let track_rect = Rect::from_min_size(Pos2::new(track_x, ry + 7.0), Vec2::new(track_w, 6.0));
-            painter.rect_filled(track_rect, CornerRadius::same(3), TRACK);
+            painter.rect_filled(track_rect, CornerRadius::same(3), pal().track);
 
             if !instant && anim_duration(1.0) > 0.0 {
                 // Smooth sweeping highlight wave (1.3s cycle, staggered per row)
@@ -4175,7 +4327,7 @@ mod v2 {
                         Pos2::new(wave_x0, track_rect.min.y),
                         Pos2::new(wave_x1, track_rect.max.y),
                     );
-                    let glow = lerp_color(TRACK, FIELD_EDGE, 0.75);
+                    let glow = lerp_color(pal().track, pal().field_edge, 0.75);
                     painter.rect_filled(wave_rect, CornerRadius::same(3), glow);
                 }
             }
@@ -4183,9 +4335,9 @@ mod v2 {
             // Subtle placeholder pills on right side
             let pill_col = if !instant && anim_duration(1.0) > 0.0 {
                 let pulse = ((time * 3.2 + row_idx as f32 * 0.8).sin() * 0.5 + 0.5) * 0.45;
-                lerp_color(TRACK, HOVER, pulse)
+                lerp_color(pal().track, pal().hover, pulse)
             } else {
-                TRACK
+                pal().track
             };
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(pct_right - 46.0, ry + 5.0), Vec2::new(46.0, 8.0)),
@@ -4206,7 +4358,7 @@ mod v2 {
         painter.rect_stroke(
             rect.expand(4.0),
             CornerRadius::same(radius + 3),
-            Stroke::new(2.0_f32, ACCENT),
+            Stroke::new(2.0_f32, pal().accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -4244,8 +4396,8 @@ mod v2 {
 
         let (fill, stroke, fg) = if !enabled {
             match style {
-                BtnStyle::Ghost | BtnStyle::GhostAccent => (Color32::TRANSPARENT, Stroke::NONE, META),
-                _ => (DISABLED, Stroke::NONE, META),
+                BtnStyle::Ghost | BtnStyle::GhostAccent => (Color32::TRANSPARENT, Stroke::NONE, pal().meta),
+                _ => (pal().disabled, Stroke::NONE, pal().meta),
             }
         } else {
             let hov_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
@@ -4255,29 +4407,29 @@ mod v2 {
             ));
             match style {
                 BtnStyle::Primary => (
-                    lerp_color(ACCENT, Color32::from_rgb(0x74, 0xE8, 0xBE), hov_t),
+                    lerp_color(pal().accent, pal().accent_hover, hov_t),
                     Stroke::NONE,
-                    ACCENT_INK,
+                    pal().accent_ink,
                 ),
                 BtnStyle::Secondary => (
-                    lerp_color(BUTTON, HOVER, hov_t),
-                    Stroke::new(1.0_f32, BUTTON_EDGE),
-                    INK,
+                    lerp_color(pal().button, pal().hover, hov_t),
+                    Stroke::new(1.0_f32, pal().button_edge),
+                    pal().ink,
                 ),
                 BtnStyle::Ghost => (
-                    lerp_color(Color32::from_rgba_unmultiplied(0x55, 0x57, 0x5D, 0), HOVER, hov_t),
+                    lerp_color(Color32::from_rgba_unmultiplied(pal().hover.r(), pal().hover.g(), pal().hover.b(), 0), pal().hover, hov_t),
                     Stroke::NONE,
-                    lerp_color(BODY, INK, hov_t),
+                    lerp_color(pal().body, pal().ink, hov_t),
                 ),
                 BtnStyle::GhostAccent => (
-                    lerp_color(Color32::from_rgba_unmultiplied(0x55, 0x57, 0x5D, 0), HOVER, hov_t),
+                    lerp_color(Color32::from_rgba_unmultiplied(pal().hover.r(), pal().hover.g(), pal().hover.b(), 0), pal().hover, hov_t),
                     Stroke::NONE,
-                    ACCENT,
+                    pal().accent,
                 ),
                 BtnStyle::Critical => (
-                    lerp_color(CRITICAL, Color32::from_rgb(0x68, 0x35, 0x38), hov_t),
+                    lerp_color(pal().critical, pal().critical_hover, hov_t),
                     Stroke::NONE,
-                    LOW,
+                    pal().low,
                 ),
             }
         };
@@ -4367,19 +4519,19 @@ mod v2 {
         };
         let bg = if !enabled {
             if filled {
-                DISABLED
+                pal().disabled
             } else {
                 Color32::TRANSPARENT
             }
         } else if filled {
-            lerp_color(BUTTON, HOVER, hov_t)
+            lerp_color(pal().button, pal().hover, hov_t)
         } else {
-            lerp_color(Color32::from_rgba_unmultiplied(0x55, 0x57, 0x5D, 0), HOVER, hov_t)
+            lerp_color(Color32::from_rgba_unmultiplied(pal().hover.r(), pal().hover.g(), pal().hover.b(), 0), pal().hover, hov_t)
         };
         let fg = if !enabled {
             Color32::from_rgb(0x6C, 0x6E, 0x74)
         } else {
-            lerp_color(BODY, INK, hov_t)
+            lerp_color(pal().body, pal().ink, hov_t)
         };
         if bg != Color32::TRANSPARENT {
             painter.rect_filled(rect, CornerRadius::same(radius), bg);
@@ -4434,11 +4586,11 @@ mod v2 {
         let painter = ui.painter();
         let kx = (rect.min.x + 13.0) + ((rect.max.x - 13.0) - (rect.min.x + 13.0)) * t;
         let (bg, knob_col) = if !enabled {
-            (DISABLED, META)
+            (pal().disabled, pal().meta)
         } else {
             (
-                lerp_color(FIELD_EDGE, ACCENT, t),
-                lerp_color(KNOB, ACCENT_INK, t),
+                lerp_color(pal().field_edge, pal().accent, t),
+                lerp_color(pal().knob, pal().accent_ink, t),
             )
         };
         painter.rect_filled(rect, CornerRadius::same(13), bg);
@@ -4488,7 +4640,7 @@ mod v2 {
             ui.painter().rect_stroke(
                 hit_rect.expand(2.0),
                 CornerRadius::same(5),
-                Stroke::new(2.0_f32, ACCENT),
+                Stroke::new(2.0_f32, pal().accent),
                 egui::StrokeKind::Inside,
             );
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -4505,7 +4657,7 @@ mod v2 {
                 egui::Id::new("v2_tooltip_layer"),
             ));
             let max_tip_w = (sheet_bounds.width() - 32.0).max(160.0);
-            let tip_galley = fg.layout(text.to_string(), font_regular(13.0), INK, max_tip_w - 20.0);
+            let tip_galley = fg.layout(text.to_string(), font_regular(13.0), pal().ink, max_tip_w - 20.0);
             let tip_w = tip_galley.size().x + 20.0;
             let tip_h = tip_galley.size().y + 16.0;
             let tip_x = pos.x.min(sheet_bounds.max.x - 16.0 - tip_w).max(sheet_bounds.min.x + 16.0);
@@ -4516,14 +4668,14 @@ mod v2 {
                 hit_rect.max.y + 8.0
             };
             let tip_rect = Rect::from_min_size(Pos2::new(tip_x, tip_y), Vec2::new(tip_w, tip_h));
-            fg.rect_filled(tip_rect, CornerRadius::same(8), SHELL);
+            fg.rect_filled(tip_rect, CornerRadius::same(8), pal().shell);
             fg.rect_stroke(
                 tip_rect,
                 CornerRadius::same(8),
-                Stroke::new(1.0_f32, EDGE),
+                Stroke::new(1.0_f32, pal().edge),
                 egui::StrokeKind::Inside,
             );
-            fg.galley(Pos2::new(tip_rect.min.x + 10.0, tip_rect.min.y + 8.0), tip_galley, INK);
+            fg.galley(Pos2::new(tip_rect.min.x + 10.0, tip_rect.min.y + 8.0), tip_galley, pal().ink);
         }
         size.x
     }
@@ -4549,7 +4701,7 @@ mod v2 {
             egui::Align2::LEFT_TOP,
             label,
             font_semibold(13.0),
-            BODY,
+            pal().body,
         );
         let Some(p) = pct else {
             painter.text(
@@ -4557,7 +4709,7 @@ mod v2 {
                 egui::Align2::LEFT_TOP,
                 missing_copy,
                 font_regular(13.0),
-                META,
+                pal().meta,
             );
             return;
         };
@@ -4569,7 +4721,7 @@ mod v2 {
         let track_x = x_start + 30.0;
         let track_w = (pct_right - pct_w - 8.0 - track_x).max(60.0);
         let track_rect = Rect::from_min_size(Pos2::new(track_x, y + 7.0), Vec2::new(track_w, 6.0));
-        painter.rect_filled(track_rect, CornerRadius::same(3), TRACK);
+        painter.rect_filled(track_rect, CornerRadius::same(3), pal().track);
         let anim_frac = ui.ctx().animate_value_with_time(
             anim_id,
             p as f32 / 100.0,
@@ -4602,7 +4754,7 @@ mod v2 {
                 egui::Align2::RIGHT_TOP,
                 reset_text,
                 font_regular(13.0),
-                BODY,
+                pal().body,
             );
         }
     }
@@ -4836,6 +4988,9 @@ impl CodexSwitchApp {
         }
 
         let mut settings = AppSettings::default();
+        if screen == "accounts-light" || screen.starts_with("16-light-parity") {
+            settings.theme_mode = ThemeMode::Light;
+        }
         let mut active_profile = if matches!(screen, "02-add-1" | "03-sign-in-1") {
             None
         } else {
@@ -5076,6 +5231,7 @@ impl CodexSwitchApp {
             pending_focus_id: None,
             tooltip_dismissed: None,
             quitting: false,
+            applied_light_theme: None,
             preview_mode: true,
             preview_switching_target,
             preview_focus_switch,
@@ -5110,6 +5266,13 @@ impl CodexSwitchApp {
 
 impl eframe::App for CodexSwitchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Sync active light/dark theme palette
+        let want_light = self.settings.theme_mode.is_light();
+        if self.applied_light_theme != Some(want_light) {
+            v2::apply_visuals(ctx, want_light);
+            self.applied_light_theme = Some(want_light);
+        }
+
         // Apply deferred keyboard focus restoration (Board 18)
         if let Some(fid) = self.pending_focus_id.take() {
             ctx.memory_mut(|m| m.request_focus(fid));
@@ -5268,13 +5431,13 @@ impl eframe::App for CodexSwitchApp {
         egui::TopBottomPanel::top("v2_toolbar")
             .exact_height(toolbar_h)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(v2::SHELL))
+            .frame(egui::Frame::new().fill(v2::pal().shell))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let cy = rect.center().y;
                 // Mark at (20, cy - 12), size 24
                 let mark_rect = Rect::from_min_size(Pos2::new(rect.min.x + 20.0, cy - 12.0), Vec2::splat(24.0));
-                v2::paint_icon(ui.painter(), mark_rect, v2::Icon::Monogram, v2::ACCENT);
+                v2::paint_icon(ui.painter(), mark_rect, v2::Icon::Monogram, v2::pal().accent);
 
                 let heading = if in_add {
                     "Add account"
@@ -5291,7 +5454,7 @@ impl eframe::App for CodexSwitchApp {
                     egui::Align2::LEFT_TOP,
                     heading,
                     v2::font_semibold(heading_size),
-                    v2::INK,
+                    v2::pal().ink,
                 );
 
                 // Right-aligned controls (inset 20)
@@ -5433,7 +5596,7 @@ impl eframe::App for CodexSwitchApp {
         egui::TopBottomPanel::bottom("v2_footer")
             .exact_height(footer_h)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(v2::SHELL))
+            .frame(egui::Frame::new().fill(v2::pal().shell))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let cy = rect.center().y;
@@ -5448,21 +5611,21 @@ impl eframe::App for CodexSwitchApp {
                         p,
                         Rect::from_min_size(Pos2::new(left, y1 + 2.0), Vec2::splat(16.0)),
                         v2::Icon::Alert,
-                        v2::LOW,
+                        v2::pal().low,
                     );
                     p.text(
                         Pos2::new(left + 24.0, y1),
                         egui::Align2::LEFT_TOP,
                         title,
                         v2::font_semibold(14.0),
-                        v2::LOW,
+                        v2::pal().low,
                     );
                     p.text(
                         Pos2::new(left, y1 + 23.0),
                         egui::Align2::LEFT_TOP,
                         detail,
                         v2::font_regular(13.0),
-                        v2::BODY,
+                        v2::pal().body,
                     );
                     return;
                 }
@@ -5474,7 +5637,7 @@ impl eframe::App for CodexSwitchApp {
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                         v2::Icon::Restart,
-                        v2::INK,
+                        v2::pal().ink,
                         -spin_angle,
                     );
                     p.text(
@@ -5482,7 +5645,7 @@ impl eframe::App for CodexSwitchApp {
                         egui::Align2::LEFT_TOP,
                         format!("Closing Codex for {target_lbl}\u{2026}"),
                         v2::font_regular(13.0),
-                        v2::INK,
+                        v2::pal().ink,
                     );
                     let cancel_rect = Rect::from_min_size(Pos2::new(right - 76.0, cy - 16.0), Vec2::new(76.0, 32.0));
                     if v2::button_at(
@@ -5509,14 +5672,14 @@ impl eframe::App for CodexSwitchApp {
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                         v2::Icon::Tick,
-                        v2::META,
+                        v2::pal().meta,
                     );
                     p.text(
                         Pos2::new(left + 23.0, cy - 9.0),
                         egui::Align2::LEFT_TOP,
                         "Changes save automatically",
                         v2::font_regular(13.0),
-                        v2::META,
+                        v2::pal().meta,
                     );
                     return;
                 }
@@ -5532,42 +5695,42 @@ impl eframe::App for CodexSwitchApp {
                             p,
                             Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                             v2::Icon::Time,
-                            v2::META,
+                            v2::pal().meta,
                         );
                         p.text(
                             Pos2::new(left + 23.0, cy - 9.0),
                             egui::Align2::LEFT_TOP,
                             "Waiting for sign-in",
                             v2::font_regular(13.0),
-                            v2::META,
+                            v2::pal().meta,
                         );
                     } else if let Some(email) = &self.live_info.email {
                         v2::paint_icon(
                             p,
                             Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                             v2::Icon::Desktop,
-                            v2::META,
+                            v2::pal().meta,
                         );
                         p.text(
                             Pos2::new(left + 23.0, cy - 9.0),
                             egui::Align2::LEFT_TOP,
                             format!("Current login     {email}"),
                             v2::font_regular(13.0),
-                            v2::META,
+                            v2::pal().meta,
                         );
                     } else {
                         v2::paint_icon(
                             p,
                             Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                             v2::Icon::Lock,
-                            v2::META,
+                            v2::pal().meta,
                         );
                         p.text(
                             Pos2::new(left + 23.0, cy - 9.0),
                             egui::Align2::LEFT_TOP,
                             "Logins are saved in Windows Credential Manager",
                             v2::font_regular(13.0),
-                            v2::META,
+                            v2::pal().meta,
                         );
                     }
                     return;
@@ -5579,14 +5742,14 @@ impl eframe::App for CodexSwitchApp {
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                         v2::Icon::Lock,
-                        v2::META,
+                        v2::pal().meta,
                     );
                     p.text(
                         Pos2::new(left + 23.0, cy - 9.0),
                         egui::Align2::LEFT_TOP,
                         "Logins are saved in Windows Credential Manager",
                         v2::font_regular(13.0),
-                        v2::META,
+                        v2::pal().meta,
                     );
                     return;
                 }
@@ -5594,15 +5757,15 @@ impl eframe::App for CodexSwitchApp {
                 // 6. Manage mode footer
                 if in_manage {
                     let (ic, text, col) = if self.renaming.is_some() {
-                        (v2::Icon::Pencil, "Enter saves the name. Esc cancels.".to_string(), v2::BODY)
+                        (v2::Icon::Pencil, "Enter saves the name. Esc cancels.".to_string(), v2::pal().body)
                     } else if self.editing_note.is_some() {
-                        (v2::Icon::Pencil, "Enter saves the note. Esc cancels.".to_string(), v2::BODY)
+                        (v2::Icon::Pencil, "Enter saves the note. Esc cancels.".to_string(), v2::pal().body)
                     } else if self.confirm_delete.is_some() {
-                        (v2::Icon::Trash, "Your OpenAI account stays open".to_string(), v2::BODY)
+                        (v2::Icon::Trash, "Your OpenAI account stays open".to_string(), v2::pal().body)
                     } else if let Some(FooterBanner::Success(msg)) = &self.footer_banner {
-                        (v2::Icon::Tick, msg.clone(), v2::ACCENT)
+                        (v2::Icon::Tick, msg.clone(), v2::pal().accent)
                     } else {
-                        (v2::Icon::Up, "Use the arrows to set the order".to_string(), v2::BODY)
+                        (v2::Icon::Up, "Use the arrows to set the order".to_string(), v2::pal().body)
                     };
                     v2::paint_icon(
                         p,
@@ -5639,9 +5802,9 @@ impl eframe::App for CodexSwitchApp {
                 // 7. Normal Accounts footer (banner / error / failed-refresh / process+refresh)
                 if let Some(banner) = &self.footer_banner {
                     let (ic, msg, col, show_btn) = match banner {
-                        FooterBanner::Success(m) => (v2::Icon::Tick, m.as_str(), v2::ACCENT, false),
-                        FooterBanner::Info(m) => (v2::Icon::Desktop, m.as_str(), v2::BODY, false),
-                        FooterBanner::Error(m) => (v2::Icon::Alert, m.as_str(), v2::LOW, true),
+                        FooterBanner::Success(m) => (v2::Icon::Tick, m.as_str(), v2::pal().accent, false),
+                        FooterBanner::Info(m) => (v2::Icon::Desktop, m.as_str(), v2::pal().body, false),
+                        FooterBanner::Error(m) => (v2::Icon::Alert, m.as_str(), v2::pal().low, true),
                         FooterBanner::RelaunchFailed { .. } => unreachable!(),
                     };
                     v2::paint_icon(
@@ -5705,14 +5868,14 @@ impl eframe::App for CodexSwitchApp {
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
                         v2::Icon::Alert,
-                        v2::WARN,
+                        v2::pal().warn,
                     );
                     p.text(
                         Pos2::new(left + 23.0, cy - 9.0),
                         egui::Align2::LEFT_TOP,
                         msg,
                         v2::font_regular(13.0),
-                        v2::WARN,
+                        v2::pal().warn,
                     );
                     let ref_btn = Rect::from_min_size(Pos2::new(right - 76.0, cy - 16.0), Vec2::new(76.0, 32.0));
                     if v2::button_at(
@@ -5746,11 +5909,11 @@ impl eframe::App for CodexSwitchApp {
                     p,
                     Rect::from_min_size(Pos2::new(x0, cy - 8.0), Vec2::splat(16.0)),
                     proc_ic,
-                    v2::META,
+                    v2::pal().meta,
                 );
-                let g_proc = p.layout_no_wrap(proc_name.to_string(), v2::font_semibold(13.0), v2::BODY);
+                let g_proc = p.layout_no_wrap(proc_name.to_string(), v2::font_semibold(13.0), v2::pal().body);
                 let pw = g_proc.size().x;
-                p.galley(Pos2::new(x0 + 24.0, cy - 9.0), g_proc, v2::BODY);
+                p.galley(Pos2::new(x0 + 24.0, cy - 9.0), g_proc, v2::pal().body);
                 if self.codex_desktop_running || self.codex_running {
                     let dot_x = x0 + 24.0 + pw + 8.0;
                     p.text(
@@ -5758,7 +5921,7 @@ impl eframe::App for CodexSwitchApp {
                         egui::Align2::LEFT_TOP,
                         "\u{00B7}",
                         v2::font_regular(12.0),
-                        v2::META,
+                        v2::pal().meta,
                     );
                     let hint = if self.codex_desktop_running || self.codex_running {
                         "Switching restarts Codex"
@@ -5770,12 +5933,12 @@ impl eframe::App for CodexSwitchApp {
                         egui::Align2::LEFT_TOP,
                         hint,
                         v2::font_regular(13.0),
-                        v2::BODY,
+                        v2::pal().body,
                     );
                 }
 
                 let ref_label = if self.refreshing { "Refreshing\u{2026}" } else { "Refresh" };
-                let g_ref = p.layout_no_wrap(ref_label.to_string(), v2::font_semibold(13.0), v2::BODY);
+                let g_ref = p.layout_no_wrap(ref_label.to_string(), v2::font_semibold(13.0), v2::pal().body);
                 let hit = Rect::from_min_size(
                     Pos2::new(right - 32.0 - g_ref.size().x - 6.0, cy - 16.0),
                     Vec2::new(g_ref.size().x + 38.0, 32.0),
@@ -5793,9 +5956,9 @@ impl eframe::App for CodexSwitchApp {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 let rcol = if resp.hovered() && !self.refreshing {
-                    v2::INK
+                    v2::pal().ink
                 } else {
-                    v2::BODY
+                    v2::pal().body
                 };
                 p.text(
                     Pos2::new(right - 32.0 - 4.0, cy - 9.0),
@@ -5808,7 +5971,7 @@ impl eframe::App for CodexSwitchApp {
                     p,
                     Rect::from_min_size(Pos2::new(right - 25.0, cy - 9.0), Vec2::splat(18.0)),
                     v2::Icon::Refresh,
-                    if self.refreshing { v2::ACCENT } else { rcol },
+                    if self.refreshing { v2::pal().accent } else { rcol },
                     if self.refreshing { spin_angle } else { 0.0 },
                 );
                 if resp.clicked() {
@@ -5834,7 +5997,7 @@ impl eframe::App for CodexSwitchApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(v2::SHELL)
+                    .fill(v2::pal().shell)
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
@@ -5849,7 +6012,7 @@ impl eframe::App for CodexSwitchApp {
                             // Card 1: Usage (height 183)
                             let (c1, _) = ui.allocate_exact_size(Vec2::new(w, 183.0), egui::Sense::hover());
                             let p = ui.painter();
-                            p.rect_filled(c1, CornerRadius::same(15), v2::SHEET);
+                            p.rect_filled(c1, CornerRadius::same(15), v2::pal().sheet);
 
                             // Row 1: Refresh usage automatically
                             p.text(
@@ -5857,14 +6020,14 @@ impl eframe::App for CodexSwitchApp {
                                 egui::Align2::LEFT_TOP,
                                 "Refresh usage automatically",
                                 v2::font_semibold(15.0),
-                                v2::INK,
+                                v2::pal().ink,
                             );
                             p.text(
                                 Pos2::new(c1.min.x + 16.0, c1.min.y + 42.0),
                                 egui::Align2::LEFT_TOP,
                                 "Check all saved accounts every five minutes.",
                                 v2::font_regular(13.0),
-                                v2::BODY,
+                                v2::pal().body,
                             );
                             let t1 = Rect::from_min_size(Pos2::new(c1.max.x - 60.0, c1.min.y + 26.0), Vec2::new(44.0, 26.0));
                             if v2::toggle_switch(ui, t1, "set_auto_poll", &mut self.settings.auto_poll) {
@@ -5876,7 +6039,7 @@ impl eframe::App for CodexSwitchApp {
                             p.rect_filled(
                                 Rect::from_min_size(Pos2::new(c1.min.x + 16.0, c1.min.y + 78.0), Vec2::new(w - 32.0, 1.0)),
                                 CornerRadius::ZERO,
-                                v2::LINE,
+                                v2::pal().line,
                             );
 
                             // Row 2: Use expiring reset credits
@@ -5885,15 +6048,15 @@ impl eframe::App for CodexSwitchApp {
                                 egui::Align2::LEFT_TOP,
                                 "Use expiring reset credits",
                                 v2::font_semibold(15.0),
-                                v2::INK,
+                                v2::pal().ink,
                             );
                             let desc2 = p.layout(
                                 "On refresh, use available reset credits that expire within 10 minutes on any saved account.".to_string(),
                                 v2::font_regular(13.0),
-                                v2::BODY,
+                                v2::pal().body,
                                 (w - 92.0).max(160.0),
                             );
-                            p.galley(Pos2::new(c1.min.x + 16.0, c1.min.y + 125.0), desc2, v2::BODY);
+                            p.galley(Pos2::new(c1.min.x + 16.0, c1.min.y + 125.0), desc2, v2::pal().body);
                             let t2 = Rect::from_min_size(Pos2::new(c1.max.x - 60.0, c1.min.y + 118.0), Vec2::new(44.0, 26.0));
                             if v2::toggle_switch(ui, t2, "set_auto_reset", &mut self.settings.auto_reset) {
                                 changed = true;
@@ -5905,22 +6068,22 @@ impl eframe::App for CodexSwitchApp {
                             let tray_on = self.settings.tray_enabled;
                             let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 435.0), egui::Sense::hover());
                             let p = ui.painter();
-                            p.rect_filled(c2, CornerRadius::same(15), v2::SHEET);
+                            p.rect_filled(c2, CornerRadius::same(15), v2::pal().sheet);
 
                             p.text(
                                 Pos2::new(c2.min.x + 16.0, c2.min.y + 19.0),
                                 egui::Align2::LEFT_TOP,
                                 "Show system tray icon",
                                 v2::font_semibold(15.0),
-                                v2::INK,
+                                v2::pal().ink,
                             );
                             let desc3 = p.layout(
                                 "Open the switcher or refresh usage from the Windows system tray.".to_string(),
                                 v2::font_regular(13.0),
-                                v2::BODY,
+                                v2::pal().body,
                                 (w - 92.0).max(160.0),
                             );
-                            p.galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 43.0), desc3, v2::BODY);
+                            p.galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 43.0), desc3, v2::pal().body);
                             let t3 = Rect::from_min_size(Pos2::new(c2.max.x - 60.0, c2.min.y + 36.0), Vec2::new(44.0, 26.0));
                             if v2::toggle_switch(ui, t3, "set_tray", &mut self.settings.tray_enabled) {
                                 changed = true;
@@ -5943,12 +6106,12 @@ impl eframe::App for CodexSwitchApp {
                             p.rect_filled(
                                 Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 98.0), Vec2::new(w - 32.0, 1.0)),
                                 CornerRadius::ZERO,
-                                v2::LINE,
+                                v2::pal().line,
                             );
 
                             // Close button minimizes to tray
-                            let sub_title_col = if tray_on { v2::INK } else { v2::META };
-                            let sub_body_col = if tray_on { v2::BODY } else { v2::META };
+                            let sub_title_col = if tray_on { v2::pal().ink } else { v2::pal().meta };
+                            let sub_body_col = if tray_on { v2::pal().body } else { v2::pal().meta };
                             p.text(
                                 Pos2::new(c2.min.x + 16.0, c2.min.y + 115.0),
                                 egui::Align2::LEFT_TOP,
@@ -5973,7 +6136,7 @@ impl eframe::App for CodexSwitchApp {
                             p.rect_filled(
                                 Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 190.0), Vec2::new(w - 32.0, 1.0)),
                                 CornerRadius::ZERO,
-                                v2::LINE,
+                                v2::pal().line,
                             );
 
                             // Start minimized to tray
@@ -6001,7 +6164,7 @@ impl eframe::App for CodexSwitchApp {
                             p.rect_filled(
                                 Rect::from_min_size(Pos2::new(c2.min.x + 16.0, c2.min.y + 286.0), Vec2::new(w - 32.0, 1.0)),
                                 CornerRadius::ZERO,
-                                v2::LINE,
+                                v2::pal().line,
                             );
 
                             // Low-quota alert segmented control
@@ -6016,7 +6179,7 @@ impl eframe::App for CodexSwitchApp {
                                 Pos2::new(c2.min.x + 16.0, c2.min.y + 334.0),
                                 Vec2::new(w - 32.0, 36.0),
                             );
-                            p.rect_filled(seg_outer, CornerRadius::same(10), v2::FIELD);
+                            p.rect_filled(seg_outer, CornerRadius::same(10), v2::pal().field);
                             let seg_w = (seg_outer.width() - 18.0) / 4.0;
                             let alert_vals = [(0u8, "Off"), (10, "10%"), (20, "20%"), (30, "30%")];
                             let alert_sel_idx = alert_vals
@@ -6038,7 +6201,7 @@ impl eframe::App for CodexSwitchApp {
                             ui.painter().rect_filled(
                                 pill_r,
                                 CornerRadius::same(8),
-                                if tray_on { v2::HOVER } else { v2::DISABLED },
+                                if tray_on { v2::pal().hover } else { v2::pal().disabled },
                             );
                             for (i, (val, lbl)) in alert_vals.iter().enumerate() {
                                 let sr = Rect::from_min_size(
@@ -6062,11 +6225,11 @@ impl eframe::App for CodexSwitchApp {
                                     v2::paint_focus_ring(ui.painter(), sr, 8);
                                 }
                                 let tc = if !tray_on {
-                                    v2::META
+                                    v2::pal().meta
                                 } else if sel {
-                                    v2::INK
+                                    v2::pal().ink
                                 } else {
-                                    v2::BODY
+                                    v2::pal().body
                                 };
                                 let f = if sel { v2::font_semibold(14.0) } else { v2::font_regular(14.0) };
                                 let g = ui.painter().layout_no_wrap(lbl.to_string(), f, tc);
@@ -6092,22 +6255,105 @@ impl eframe::App for CodexSwitchApp {
 
                             ui.add_space(16.0);
 
-                            // Card 3: Interface scale (height 140)
-                            let (c3, _) = ui.allocate_exact_size(Vec2::new(w, 140.0), egui::Sense::hover());
+                            // Card 3: Appearance (Theme + Interface scale, height 278)
+                            let (c3, _) = ui.allocate_exact_size(Vec2::new(w, 278.0), egui::Sense::hover());
                             let p = ui.painter();
-                            p.rect_filled(c3, CornerRadius::same(15), v2::SHEET);
+                            p.rect_filled(c3, CornerRadius::same(15), v2::pal().sheet);
+
+                            // Theme segmented control
                             p.text(
                                 Pos2::new(c3.min.x + 16.0, c3.min.y + 16.0),
                                 egui::Align2::LEFT_TOP,
-                                "Interface scale",
+                                "Theme",
                                 v2::font_semibold(15.0),
-                                v2::INK,
+                                v2::pal().ink,
                             );
-                            let sc_outer = Rect::from_min_size(
+                            let th_outer = Rect::from_min_size(
                                 Pos2::new(c3.min.x + 16.0, c3.min.y + 47.0),
                                 Vec2::new(w - 32.0, 36.0),
                             );
-                            p.rect_filled(sc_outer, CornerRadius::same(10), v2::FIELD);
+                            p.rect_filled(th_outer, CornerRadius::same(10), v2::pal().field);
+                            let th_w = (th_outer.width() - 14.0) / 3.0;
+                            let theme_vals = [
+                                (ThemeMode::System, "System"),
+                                (ThemeMode::Dark, "Dark"),
+                                (ThemeMode::Light, "Light"),
+                            ];
+                            let th_sel_idx = theme_vals
+                                .iter()
+                                .position(|(v, _)| *v == self.settings.theme_mode)
+                                .unwrap_or(1) as f32;
+                            let anim_th_idx = ctx.animate_value_with_time(
+                                egui::Id::new("seg_theme_pill"),
+                                th_sel_idx,
+                                if self.preview_mode { 0.0 } else { v2::anim_duration(0.14) },
+                            );
+                            let th_pill = Rect::from_min_size(
+                                Pos2::new(
+                                    th_outer.min.x + 3.0 + anim_th_idx * (th_w + 4.0),
+                                    th_outer.min.y + 3.0,
+                                ),
+                                Vec2::new(th_w, 30.0),
+                            );
+                            ui.painter().rect_filled(th_pill, CornerRadius::same(8), v2::pal().hover);
+                            for (i, (val, lbl)) in theme_vals.iter().enumerate() {
+                                let sr = Rect::from_min_size(
+                                    Pos2::new(th_outer.min.x + 3.0 + i as f32 * (th_w + 4.0), th_outer.min.y + 3.0),
+                                    Vec2::new(th_w, 30.0),
+                                );
+                                let sel = self.settings.theme_mode == *val;
+                                let resp = ui.interact(
+                                    sr,
+                                    ui.make_persistent_id(("seg_theme", i)),
+                                    egui::Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    self.settings.theme_mode = *val;
+                                    changed = true;
+                                }
+                                if resp.has_focus() {
+                                    v2::paint_focus_ring(ui.painter(), sr, 8);
+                                }
+                                let tc = if sel { v2::pal().ink } else { v2::pal().body };
+                                let f = if sel { v2::font_semibold(14.0) } else { v2::font_regular(14.0) };
+                                let g = ui.painter().layout_no_wrap(lbl.to_string(), f, tc);
+                                ui.painter().galley(
+                                    Pos2::new(sr.center().x - g.size().x / 2.0, sr.center().y - g.size().y / 2.0 - 0.5),
+                                    g,
+                                    tc,
+                                );
+                            }
+                            let desc_th = ui.painter().layout(
+                                "Follow Windows appearance or lock Dark or Light mode.".to_string(),
+                                v2::font_regular(13.0),
+                                v2::pal().body,
+                                w - 32.0,
+                            );
+                            ui.painter().galley(Pos2::new(c3.min.x + 16.0, c3.min.y + 94.0), desc_th, v2::pal().body);
+
+                            // Divider
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(Pos2::new(c3.min.x + 16.0, c3.min.y + 132.0), Vec2::new(w - 32.0, 1.0)),
+                                CornerRadius::ZERO,
+                                v2::pal().line,
+                            );
+
+                            // Interface scale segmented control
+                            ui.painter().text(
+                                Pos2::new(c3.min.x + 16.0, c3.min.y + 148.0),
+                                egui::Align2::LEFT_TOP,
+                                "Interface scale",
+                                v2::font_semibold(15.0),
+                                v2::pal().ink,
+                            );
+                            let sc_outer = Rect::from_min_size(
+                                Pos2::new(c3.min.x + 16.0, c3.min.y + 179.0),
+                                Vec2::new(w - 32.0, 36.0),
+                            );
+                            ui.painter().rect_filled(sc_outer, CornerRadius::same(10), v2::pal().field);
                             let sc_w = (sc_outer.width() - 18.0) / 4.0;
                             let scale_vals = [(80u8, "80%"), (85, "85%"), (90, "90%"), (100, "100%")];
                             let sc_sel_idx = scale_vals
@@ -6126,7 +6372,7 @@ impl eframe::App for CodexSwitchApp {
                                 ),
                                 Vec2::new(sc_w, 30.0),
                             );
-                            ui.painter().rect_filled(sc_pill, CornerRadius::same(8), v2::HOVER);
+                            ui.painter().rect_filled(sc_pill, CornerRadius::same(8), v2::pal().hover);
                             for (i, (val, lbl)) in scale_vals.iter().enumerate() {
                                 let sr = Rect::from_min_size(
                                     Pos2::new(sc_outer.min.x + 3.0 + i as f32 * (sc_w + 4.0), sc_outer.min.y + 3.0),
@@ -6148,7 +6394,7 @@ impl eframe::App for CodexSwitchApp {
                                 if resp.has_focus() {
                                     v2::paint_focus_ring(ui.painter(), sr, 8);
                                 }
-                                let tc = if sel { v2::INK } else { v2::BODY };
+                                let tc = if sel { v2::pal().ink } else { v2::pal().body };
                                 let f = if sel { v2::font_semibold(14.0) } else { v2::font_regular(14.0) };
                                 let g = ui.painter().layout_no_wrap(lbl.to_string(), f, tc);
                                 ui.painter().galley(
@@ -6160,10 +6406,10 @@ impl eframe::App for CodexSwitchApp {
                             let desc5 = ui.painter().layout(
                                 "Reduce interface size for smaller screens. You can also press Ctrl - / Ctrl + / Ctrl 0.".to_string(),
                                 v2::font_regular(13.0),
-                                v2::BODY,
+                                v2::pal().body,
                                 w - 32.0,
                             );
-                            ui.painter().galley(Pos2::new(c3.min.x + 16.0, c3.min.y + 94.0), desc5, v2::BODY);
+                            ui.painter().galley(Pos2::new(c3.min.x + 16.0, c3.min.y + 226.0), desc5, v2::pal().body);
                         });
                     if changed && !self.preview_mode {
                         self.settings.save(&self.paths.settings_file);
@@ -6187,7 +6433,7 @@ impl eframe::App for CodexSwitchApp {
                         let mut save_live = false;
 
                         egui::Frame::new()
-                            .fill(v2::SHEET)
+                            .fill(v2::pal().sheet)
                             .corner_radius(CornerRadius::same(15))
                             .inner_margin(egui::Margin::symmetric(20, if compact { 12 } else { 18 }))
                             .show(ui, |ui| {
@@ -6231,7 +6477,7 @@ impl eframe::App for CodexSwitchApp {
                                                           val: &mut String,
                                                           enabled: bool,
                                                           border_override: Option<Color32>| {
-                                            ui.label(v2::rt_semi(lbl, 14.0, v2::BODY));
+                                            ui.label(v2::rt_semi(lbl, 14.0, v2::pal().body));
                                             ui.add_space(if compact { 4.0 } else { 6.0 });
                                             ui.scope(|ui| {
                                                 if let Some(col) = border_override {
@@ -6257,9 +6503,9 @@ impl eframe::App for CodexSwitchApp {
                                         };
 
                                         let id_border = if invalid_id_err.is_some() {
-                                            Some(v2::LOW)
+                                            Some(v2::pal().low)
                                         } else if matching_existing.is_some() {
-                                            Some(v2::WARN)
+                                            Some(v2::pal().warn)
                                         } else {
                                             None
                                         };
@@ -6271,22 +6517,22 @@ impl eframe::App for CodexSwitchApp {
                                         if let Some(err) = &login_error {
                                             ui.horizontal(|ui| {
                                                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::LOW);
-                                                ui.label(v2::rt_semi(err, 13.5, v2::LOW));
+                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::pal().low);
+                                                ui.label(v2::rt_semi(err, 13.5, v2::pal().low));
                                             });
                                         } else if let Some(err) = invalid_id_err {
                                             ui.horizontal(|ui| {
                                                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::LOW);
-                                                ui.label(v2::rt_semi("Invalid profile ID", 13.5, v2::LOW));
+                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::pal().low);
+                                                ui.label(v2::rt_semi("Invalid profile ID", 13.5, v2::pal().low));
                                             });
                                             ui.add_space(3.0);
-                                            ui.label(v2::rt_reg(format!("{err}. Your entries are still here."), 13.0, v2::BODY));
+                                            ui.label(v2::rt_reg(format!("{err}. Your entries are still here."), 13.0, v2::pal().body));
                                         } else if let Some(existing) = &matching_existing {
                                             ui.horizontal(|ui| {
                                                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::WARN);
-                                                ui.label(v2::rt_semi("This will replace a saved login", 13.5, v2::WARN));
+                                                v2::paint_icon(ui.painter(), ic_r, v2::Icon::Alert, v2::pal().warn);
+                                                ui.label(v2::rt_semi("This will replace a saved login", 13.5, v2::pal().warn));
                                             });
                                             ui.add_space(3.0);
                                             let plan_s = existing
@@ -6301,19 +6547,19 @@ impl eframe::App for CodexSwitchApp {
                                                     existing.name, existing.label
                                                 ),
                                                 13.0,
-                                                v2::BODY,
+                                                v2::pal().body,
                                             ));
                                         } else if browser_login_active {
                                             ui.label(v2::rt_reg(
                                                 "Complete sign-in in your browser. Codex stays open and the new login saves automatically.",
                                                 14.0,
-                                                v2::BODY,
+                                                v2::pal().body,
                                             ));
                                         } else {
                                             ui.label(v2::rt_reg(
                                                 "Browser sign-in keeps Codex open. Reusing a profile ID replaces its saved login.",
                                                 14.0,
-                                                v2::BODY,
+                                                v2::pal().body,
                                             ));
                                         }
                                     });
@@ -6464,7 +6710,7 @@ impl eframe::App for CodexSwitchApp {
                 // 3. Empty States (02-add-1 with live login, 03-sign-in-1 without live login)
                 if !has_profiles {
                     egui::Frame::new()
-                        .fill(v2::SHEET)
+                        .fill(v2::pal().sheet)
                         .corner_radius(CornerRadius::same(15))
                         .show(ui, |ui| {
                             ui.set_min_size(ui.available_size());
@@ -6489,14 +6735,14 @@ impl eframe::App for CodexSwitchApp {
                                             .and_then(|e| e.split('@').next())
                                             .unwrap_or("studio");
                                         let av_rect = Rect::from_min_size(Pos2::new(cx - 16.0, y0), Vec2::splat(32.0));
-                                        v2::paint_avatar(p, av_rect, avatar_id, v2::ACCENT);
+                                        v2::paint_avatar(p, av_rect, avatar_id, v2::pal().accent);
 
                                         p.text(
                                             Pos2::new(cx, y0 + 46.0),
                                             egui::Align2::CENTER_TOP,
                                             "Save this login?",
                                             v2::font_semibold(23.0),
-                                            v2::INK,
+                                            v2::pal().ink,
                                         );
                                         let sub = match (&self.live_info.email, &self.live_info.plan) {
                                             (Some(e), Some(pl)) => format!("{e}   \u{00B7}   {pl}"),
@@ -6509,7 +6755,7 @@ impl eframe::App for CodexSwitchApp {
                                             egui::Align2::CENTER_TOP,
                                             sub,
                                             v2::font_regular(15.0),
-                                            v2::BODY,
+                                            v2::pal().body,
                                         );
 
                                         let btn_w = (sheet.width() - 40.0).min(280.0);
@@ -6562,22 +6808,22 @@ impl eframe::App for CodexSwitchApp {
                                     } else {
                                         let y0 = if compact { sheet.min.y + 20.0 } else { sheet.min.y + 115.0 };
                                         let m_rect = Rect::from_min_size(Pos2::new(cx - 22.0, y0), Vec2::splat(44.0));
-                                        v2::paint_icon(p, m_rect, v2::Icon::Monogram, v2::ACCENT);
+                                        v2::paint_icon(p, m_rect, v2::Icon::Monogram, v2::pal().accent);
 
                                         p.text(
                                             Pos2::new(cx, y0 + 58.0),
                                             egui::Align2::CENTER_TOP,
                                             "Add your first account",
                                             v2::font_semibold(23.0),
-                                            v2::INK,
+                                            v2::pal().ink,
                                         );
                                         let desc = p.layout(
                                             "Sign in through your browser to save a Codex account on this PC.".to_string(),
                                             v2::font_regular(15.0),
-                                            v2::BODY,
+                                            v2::pal().body,
                                             (sheet.width() - 40.0).min(300.0),
                                         );
-                                        p.galley(Pos2::new(cx - desc.size().x / 2.0, y0 + 102.0), desc, v2::BODY);
+                                        p.galley(Pos2::new(cx - desc.size().x / 2.0, y0 + 102.0), desc, v2::pal().body);
 
                                         let btn_w = (sheet.width() - 40.0).min(280.0);
                                         let b1 = Rect::from_min_size(Pos2::new(cx - btn_w / 2.0, y0 + 174.0), Vec2::new(btn_w, 40.0));
@@ -6629,7 +6875,7 @@ impl eframe::App for CodexSwitchApp {
                 let mut focus_after_action: Option<egui::Id> = None;
 
                 egui::Frame::new()
-                    .fill(v2::SHEET)
+                    .fill(v2::pal().sheet)
                     .corner_radius(CornerRadius::same(15))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
@@ -6691,7 +6937,7 @@ impl eframe::App for CodexSwitchApp {
                                         if is_active { 1.0 } else { 0.0 },
                                         if self.preview_mode { 0.0 } else { v2::fade_duration() },
                                     );
-                                    let avatar_color = v2::lerp_color(v2::BODY, v2::ACCENT, active_t);
+                                    let avatar_color = v2::lerp_color(v2::pal().body, v2::pal().accent, active_t);
                                     let av_y = y_top + if in_manage { 16.0 } else { 18.0 };
                                     v2::paint_avatar(
                                         ui.painter(),
@@ -6712,7 +6958,7 @@ impl eframe::App for CodexSwitchApp {
                                     let plan_w = plan_text
                                         .map(|pl| {
                                             ui.painter()
-                                                .layout_no_wrap(pl.to_string(), v2::font_regular(13.0), v2::META)
+                                                .layout_no_wrap(pl.to_string(), v2::font_regular(13.0), v2::pal().meta)
                                                 .size()
                                                 .x
                                                 + 8.0
@@ -6726,7 +6972,7 @@ impl eframe::App for CodexSwitchApp {
                                         (text_max_w - plan_w).max(50.0),
                                         &profile.label,
                                         v2::font_semibold(16.0),
-                                        v2::INK,
+                                        v2::pal().ink,
                                         sheet_bounds,
                                         &mut self.tooltip_dismissed,
                                     );
@@ -6736,7 +6982,7 @@ impl eframe::App for CodexSwitchApp {
                                             egui::Align2::LEFT_TOP,
                                             pl,
                                             v2::font_regular(13.0),
-                                            v2::META,
+                                            v2::pal().meta,
                                         );
                                     }
 
@@ -6756,7 +7002,7 @@ impl eframe::App for CodexSwitchApp {
                                         text_max_w,
                                         &secondary_line,
                                         v2::font_regular(13.0),
-                                        v2::BODY,
+                                        v2::pal().body,
                                         sheet_bounds,
                                         &mut self.tooltip_dismissed,
                                     );
@@ -6812,7 +7058,7 @@ impl eframe::App for CodexSwitchApp {
                                                 egui::Align2::LEFT_TOP,
                                                 lbl,
                                                 v2::font_semibold(14.0),
-                                                v2::BODY,
+                                                v2::pal().body,
                                             );
                                             let edit_rect = Rect::from_min_size(
                                                 Pos2::new(x_left, y_top + 89.0),
@@ -6873,14 +7119,14 @@ impl eframe::App for CodexSwitchApp {
                                                 egui::Align2::LEFT_TOP,
                                                 prompt,
                                                 v2::font_semibold(16.0),
-                                                v2::INK,
+                                                v2::pal().ink,
                                             );
                                             ui.painter().text(
                                                 Pos2::new(x_left, y_top + 101.0),
                                                 egui::Align2::LEFT_TOP,
                                                 "This removes its login, note and local profile data.",
                                                 v2::font_regular(13.0),
-                                                v2::BODY,
+                                                v2::pal().body,
                                             );
                                             let cancel_r = Rect::from_min_size(Pos2::new(x_left, y_top + 142.0), Vec2::new(70.0, 32.0));
                                             let del_r = Rect::from_min_size(Pos2::new(x_left + 78.0, y_top + 142.0), Vec2::new(80.0, 32.0));
@@ -6898,21 +7144,21 @@ impl eframe::App for CodexSwitchApp {
                                                     ui.painter(),
                                                     Rect::from_min_size(Pos2::new(x_left, mid_y + 1.5), Vec2::splat(15.0)),
                                                     v2::Icon::Tick,
-                                                    v2::ACCENT,
+                                                    v2::pal().accent,
                                                 );
                                                 ui.painter().text(
                                                     Pos2::new(x_left + 21.0, mid_y),
                                                     egui::Align2::LEFT_TOP,
                                                     "Active",
                                                     v2::font_semibold(13.0),
-                                                    v2::ACCENT,
+                                                    v2::pal().accent,
                                                 );
                                             } else if !profile.note.is_empty() {
                                                 v2::paint_icon(
                                                     ui.painter(),
                                                     Rect::from_min_size(Pos2::new(x_left, mid_y + 1.5), Vec2::splat(15.0)),
                                                     v2::Icon::Note,
-                                                    v2::META,
+                                                    v2::pal().meta,
                                                 );
                                                 v2::paint_truncated_text(
                                                     ui,
@@ -6920,7 +7166,7 @@ impl eframe::App for CodexSwitchApp {
                                                     x_right - x_left - 24.0,
                                                     &profile.note,
                                                     v2::font_regular(13.0),
-                                                    v2::BODY,
+                                                    v2::pal().body,
                                                     sheet_bounds,
                                                     &mut self.tooltip_dismissed,
                                                 );
@@ -6945,7 +7191,7 @@ impl eframe::App for CodexSwitchApp {
                                         // --- NORMAL ACCOUNTS ROW ---
                                         let act_rect = Rect::from_min_size(Pos2::new(x_right - 76.0, av_y), Vec2::new(76.0, 32.0));
                                         if is_active {
-                                            let active_col = v2::lerp_color(v2::BODY, v2::ACCENT, active_t);
+                                            let active_col = v2::lerp_color(v2::pal().body, v2::pal().accent, active_t);
                                             v2::paint_icon(
                                                 ui.painter(),
                                                 Rect::from_min_size(Pos2::new(act_rect.min.x + 8.0, av_y + 8.0), Vec2::splat(16.0)),
@@ -6966,7 +7212,7 @@ impl eframe::App for CodexSwitchApp {
                                                 egui::Align2::CENTER_CENTER,
                                                 "Waiting\u{2026}",
                                                 v2::font_semibold(14.0),
-                                                v2::BODY,
+                                                v2::pal().body,
                                             );
                                         } else {
                                             let force_focus = self.preview_focus_switch.as_deref() == Some(profile.name.as_str());
@@ -6995,14 +7241,14 @@ impl eframe::App for CodexSwitchApp {
                                                     ui.painter(),
                                                     Rect::from_min_size(Pos2::new(x_left, u_y + 10.0), Vec2::splat(16.0)),
                                                     v2::Icon::Alert,
-                                                    v2::WARN,
+                                                    v2::pal().warn,
                                                 );
                                                 ui.painter().text(
                                                     Pos2::new(x_left + 22.0, u_y + 9.0),
                                                     egui::Align2::LEFT_TOP,
                                                     "Usage unavailable. Refresh to try again.",
                                                     v2::font_regular(13.0),
-                                                    v2::BODY,
+                                                    v2::pal().body,
                                                 );
                                             } else {
                                                 v2::paint_usage_bar_row(
@@ -7040,14 +7286,14 @@ impl eframe::App for CodexSwitchApp {
                                                     ui.painter(),
                                                     Rect::from_min_size(Pos2::new(x_left, u_y + 10.0), Vec2::splat(16.0)),
                                                     v2::Icon::Refresh,
-                                                    v2::META,
+                                                    v2::pal().meta,
                                                 );
                                                 ui.painter().text(
                                                     Pos2::new(x_left + 22.0, u_y + 9.0),
                                                     egui::Align2::LEFT_TOP,
                                                     "Fetching usage\u{2026}",
                                                     v2::font_regular(13.0),
-                                                    v2::META,
+                                                    v2::pal().meta,
                                                 );
                                             } else {
                                                 v2::paint_shimmer_usage_rows(
@@ -7067,7 +7313,7 @@ impl eframe::App for CodexSwitchApp {
                                             let mut items: Vec<(String, Color32)> = Vec::new();
                                             if let Some(sub) = self.sub_map.get(&profile.name) {
                                                 if let Some((badge, warn)) = sub.summary_badge() {
-                                                    items.push((badge, if warn { v2::LOW } else { v2::META }));
+                                                    items.push((badge, if warn { v2::pal().low } else { v2::pal().meta }));
                                                 }
                                             }
                                             if let Some(u) = self.usage_map.get(&profile.name) {
@@ -7079,7 +7325,7 @@ impl eframe::App for CodexSwitchApp {
                                                     } else {
                                                         format!("{rc} resets")
                                                     };
-                                                    items.push((s, v2::META));
+                                                    items.push((s, v2::pal().meta));
                                                 }
                                                 if let Some(bal) = &u.credit_balance {
                                                     let s = if bal.eq_ignore_ascii_case("unlimited") {
@@ -7087,21 +7333,21 @@ impl eframe::App for CodexSwitchApp {
                                                     } else {
                                                         format!("{bal} credit")
                                                     };
-                                                    items.push((s, v2::META));
+                                                    items.push((s, v2::pal().meta));
                                                 }
                                             }
                                             if !profile.note.is_empty() {
-                                                items.push((profile.note.clone(), v2::META));
+                                                items.push((profile.note.clone(), v2::pal().meta));
                                             }
                                             let mut mx = x_left;
                                             for (mi, (txt, col)) in items.iter().enumerate() {
                                                 if mi > 0 {
-                                                    let dot = ui.painter().layout_no_wrap("\u{00B7}".to_string(), v2::font_regular(12.0), v2::META);
+                                                    let dot = ui.painter().layout_no_wrap("\u{00B7}".to_string(), v2::font_regular(12.0), v2::pal().meta);
                                                     let dw = dot.size().x;
                                                     if mx + 16.0 + dw > x_right {
                                                         break;
                                                     }
-                                                    ui.painter().galley(Pos2::new(mx + 8.0, meta_y), dot, v2::META);
+                                                    ui.painter().galley(Pos2::new(mx + 8.0, meta_y), dot, v2::pal().meta);
                                                     mx += 16.0 + dw;
                                                 }
                                                 let avail_w = x_right - mx;
@@ -7129,7 +7375,7 @@ impl eframe::App for CodexSwitchApp {
                                         ui.painter().rect_filled(
                                             Rect::from_min_size(Pos2::new(div_rect.min.x + 16.0, div_rect.min.y), Vec2::new(sheet_w - 32.0, 1.0)),
                                             CornerRadius::ZERO,
-                                            v2::LINE,
+                                            v2::pal().line,
                                         );
                                     }
                                 }
@@ -7327,7 +7573,11 @@ fn main() -> eframe::Result<()> {
                 cc.egui_ctx.set_pixels_per_point(sc);
             }
             v2::install_fonts(&cc.egui_ctx);
-            v2::apply_visuals(&cc.egui_ctx);
+            let start_light = preview_screen
+                .as_deref()
+                .map(|s| s == "accounts-light" || s.starts_with("16-light-parity"))
+                .unwrap_or_else(|| initial_settings.theme_mode.is_light());
+            v2::apply_visuals(&cc.egui_ctx, start_light);
             if let Some(screen) = preview_screen {
                 Ok(Box::new(CodexSwitchApp::new_preview(
                     paths,
@@ -7561,8 +7811,8 @@ mod tests {
 
     #[test]
     fn v2_color_lerp_and_preview_screens_are_distinct() {
-        assert_eq!(v2::lerp_color(v2::BODY, v2::ACCENT, 0.0), v2::BODY);
-        assert_eq!(v2::lerp_color(v2::BODY, v2::ACCENT, 1.0), v2::ACCENT);
+        assert_eq!(v2::lerp_color(v2::pal().body, v2::pal().accent, 0.0), v2::pal().body);
+        assert_eq!(v2::lerp_color(v2::pal().body, v2::pal().accent, 1.0), v2::pal().accent);
 
         let paths = AppPaths::from_roots(
             env::temp_dir().join("csw-test-local"),
