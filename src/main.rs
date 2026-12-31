@@ -972,6 +972,7 @@ mod win32 {
     }
 
     pub fn detect_codex_processes() -> RunningCodex {
+        let self_pid = std::process::id();
         let mut pids = Vec::new();
         let mut has_desktop = false;
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -992,16 +993,18 @@ mod win32 {
         };
         let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
         while ok != 0 {
+            let pid = entry.th32_process_id;
+            if pid == self_pid || entry.th32_parent_process_id == self_pid {
+                ok = unsafe { Process32NextW(snap, &mut entry) };
+                continue;
+            }
             let nul = entry
                 .sz_exe_file
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.sz_exe_file.len());
             let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]).to_ascii_lowercase();
-            let pid = entry.th32_process_id;
             if name == "codex.exe" || name == "codex-code-mode-host.exe" {
-                // Skip our own isolated child app-server processes (they live in %TEMP%, not WindowsApps/AppData/Codex)
-                // Wait: desktop's codex.exe lives in Local\OpenAI\Codex\bin or WindowsApps, so include those.
                 if let Some(path) = query_process_image_path(pid) {
                     let lower = path.to_ascii_lowercase();
                     if lower.contains("openai") || lower.contains("codex") {
@@ -3401,15 +3404,6 @@ fn resolve_codex_launch_target(paths: &AppPaths) -> Option<String> {
                 }
             }
         }
-        let bin_root = paths.local_app_data.join("OpenAI").join("Codex").join("bin");
-        if let Ok(entries) = fs::read_dir(&bin_root) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("codex.exe");
-                if candidate.is_file() {
-                    return Some(candidate.to_string_lossy().to_string());
-                }
-            }
-        }
         None
     }
     #[cfg(not(windows))]
@@ -3419,6 +3413,47 @@ fn resolve_codex_launch_target(paths: &AppPaths) -> Option<String> {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+    }
+}
+
+fn auth_matches_profile(saved: &AuthInfo, live: &AuthInfo) -> bool {
+    if !live.has_credentials {
+        return false;
+    }
+    if let (Some(s_acc), Some(l_acc)) = (&saved.account_id, &live.account_id) {
+        return s_acc == l_acc;
+    }
+    if let (Some(s_email), Some(l_email)) = (&saved.email, &live.email) {
+        return s_email.eq_ignore_ascii_case(l_email);
+    }
+    !saved.has_credentials
+}
+
+fn write_auth_json_safe(auth_path: &Path, data: &[u8]) -> Result<(), String> {
+    if is_symlink_or_reparse(auth_path) {
+        return Err("Refusing to overwrite auth.json symlink".to_string());
+    }
+    if let Some(parent) = auth_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(auth_path)
+            .and_then(|mut f| {
+                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                f.write_all(data)
+            })
+            .map_err(|e| format!("Failed to write auth.json: {e}"))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(auth_path, data).map_err(|e| format!("Failed to write auth.json: {e}"))
     }
 }
 
@@ -3463,6 +3498,7 @@ enum PendingAction {
         saved_rect: Option<win32::RECT>,
         was_running: bool,
         close_sent_at: Instant,
+        last_force_kill: Option<Instant>,
     },
     #[cfg(windows)]
     RestoringWindow {
@@ -3642,14 +3678,28 @@ impl CodexSwitchApp {
         Ok(Some(ZeroizingBuf::new(bytes)))
     }
 
+    fn snapshot_buf_if_matches(&self, profile: &str, live_buf: &ZeroizingBuf) -> Result<(), String> {
+        if live_buf.is_empty() {
+            return Ok(());
+        }
+        let live_info = parse_auth_snapshot(live_buf.as_slice());
+        let saved_info = cred_load_profile(profile)
+            .ok()
+            .flatten()
+            .map(|b| parse_auth_snapshot(b.as_slice()))
+            .unwrap_or_default();
+        if auth_matches_profile(&saved_info, &live_info) {
+            cred_save_profile(profile, live_buf.as_slice())?;
+        }
+        Ok(())
+    }
+
     fn snapshot_live_to_active(&mut self) {
         let Some(active) = self.active_profile.clone() else {
             return;
         };
         if let Ok(Some(buf)) = self.read_live_auth() {
-            if !buf.is_empty() {
-                let _ = cred_save_profile(&active, buf.as_slice());
-            }
+            let _ = self.snapshot_buf_if_matches(&active, &buf);
         }
     }
 
@@ -4010,11 +4060,9 @@ impl CodexSwitchApp {
         let outgoing_profile = self.active_profile.clone();
         let outgoing_auth = self.read_live_auth().ok().flatten();
         if let (Some(out_name), Some(out_buf)) = (&outgoing_profile, &outgoing_auth) {
-            if !out_buf.is_empty() {
-                if let Err(e) = cred_save_profile(out_name, out_buf.as_slice()) {
-                    self.set_status(format!("Failed to snapshot active profile: {e}"), true);
-                    return;
-                }
+            if let Err(e) = self.snapshot_buf_if_matches(out_name, out_buf) {
+                self.set_status(format!("Failed to snapshot active profile: {e}"), true);
+                return;
             }
         }
 
@@ -4039,6 +4087,7 @@ impl CodexSwitchApp {
                 saved_rect,
                 was_running,
                 close_sent_at: Instant::now(),
+                last_force_kill: None,
             });
         } else {
             self.complete_switch(
@@ -4062,9 +4111,7 @@ impl CodexSwitchApp {
     ) {
         let latest_outgoing = self.read_live_auth().ok().flatten().or(outgoing_auth);
         if let (Some(out_name), Some(out_buf)) = (&outgoing_profile, &latest_outgoing) {
-            if !out_buf.is_empty() {
-                let _ = cred_save_profile(out_name, out_buf.as_slice());
-            }
+            let _ = self.snapshot_buf_if_matches(out_name, out_buf);
         }
 
         let target_auth = match cred_load_profile(&target) {
@@ -4080,31 +4127,8 @@ impl CodexSwitchApp {
         };
 
         let auth_path = self.paths.auth_json();
-        if is_symlink_or_reparse(&auth_path) {
-            self.set_status("Refusing to overwrite auth.json symlink", true);
-            return;
-        }
-        if let Some(parent) = auth_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        #[cfg(unix)]
-        let write_res = {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&auth_path)
-                .and_then(|mut f| {
-                    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-                    f.write_all(target_auth.as_slice())
-                })
-        };
-        #[cfg(not(unix))]
-        let write_res = fs::write(&auth_path, target_auth.as_slice());
-        if let Err(e) = write_res {
-            self.set_status(format!("Failed to write auth.json: {e}"), true);
+        if let Err(e) = write_auth_json_safe(&auth_path, target_auth.as_slice()) {
+            self.set_status(e, true);
             return;
         }
 
@@ -4118,7 +4142,7 @@ impl CodexSwitchApp {
 
                 if launch_res.is_err() {
                     if let Some(out_buf) = &latest_outgoing {
-                        let _ = fs::write(self.paths.auth_json(), out_buf.as_slice());
+                        let _ = write_auth_json_safe(&auth_path, out_buf.as_slice());
                     }
                     self.footer_banner = Some(FooterBanner::RelaunchFailed {
                         title: "Codex couldn\u{2019}t reopen".to_string(),
@@ -4220,20 +4244,30 @@ impl CodexSwitchApp {
                     };
                     match result {
                         Ok(buf) => {
-                            let make_active = self.active_profile.is_none();
-                            if let Err(err) =
-                                self.save_auth_buf(buf, &name_in, &label_in, &note_in, make_active)
+                            let live_empty = !self.live_info.has_credentials;
+                            let make_active = self.active_profile.is_none() && live_empty;
+                            let write_live = make_active;
+                            let live_copy = if write_live { Some(buf.clone()) } else { None };
+                            match self.save_auth_buf(buf, &name_in, &label_in, &note_in, make_active)
                             {
-                                if let UiMode::AddAccount {
-                                    ref mut browser_login_active,
-                                    ref mut login_error,
-                                    ..
-                                } = self.mode
-                                {
-                                    *browser_login_active = false;
-                                    *login_error = Some(err);
-                                } else {
-                                    self.footer_banner = Some(FooterBanner::Error(err));
+                                Ok(()) => {
+                                    if let Some(b) = live_copy {
+                                        let _ = write_auth_json_safe(&self.paths.auth_json(), b.as_slice());
+                                        self.reload_profiles();
+                                    }
+                                }
+                                Err(err) => {
+                                    if let UiMode::AddAccount {
+                                        ref mut browser_login_active,
+                                        ref mut login_error,
+                                        ..
+                                    } = self.mode
+                                    {
+                                        *browser_login_active = false;
+                                        *login_error = Some(err);
+                                    } else {
+                                        self.footer_banner = Some(FooterBanner::Error(err));
+                                    }
                                 }
                             }
                         }
@@ -4274,6 +4308,7 @@ impl CodexSwitchApp {
                 saved_rect,
                 was_running,
                 close_sent_at,
+                mut last_force_kill,
             } => {
                 #[cfg(windows)]
                 let running = win32::detect_codex_processes();
@@ -4289,12 +4324,21 @@ impl CodexSwitchApp {
                         saved_rect,
                         was_running,
                     );
+                } else if close_sent_at.elapsed() >= Duration::from_secs(10) {
+                    self.set_status(
+                        "Codex did not close in time. Close it manually and retry.",
+                        true,
+                    );
                 } else {
-                    if close_sent_at.elapsed() >= Duration::from_secs(1) {
+                    if close_sent_at.elapsed() >= Duration::from_secs(3)
+                        && last_force_kill
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
                         #[cfg(windows)]
                         win32::force_kill_codex_processes(&running.pids);
                         #[cfg(unix)]
                         unix_sys::force_kill_codex_processes(&running.pids);
+                        last_force_kill = Some(Instant::now());
                         self.set_status("Force closing Codex…", false);
                     }
                     self.pending = Some(PendingAction::Switching {
@@ -4305,6 +4349,7 @@ impl CodexSwitchApp {
                         saved_rect,
                         was_running,
                         close_sent_at,
+                        last_force_kill,
                     });
                 }
             }
@@ -8575,6 +8620,33 @@ mod tests {
             }
             _ => panic!("expected AddAccount mode to be preserved on save error"),
         }
+    }
+
+    #[test]
+    fn auth_matches_profile_prevents_cross_account_overwrite() {
+        let studio = AuthInfo {
+            email: Some("mira@studio.example".to_string()),
+            account_id: Some("acc-studio".to_string()),
+            has_credentials: true,
+            ..Default::default()
+        };
+        let studio_refreshed = AuthInfo {
+            email: Some("mira@studio.example".to_string()),
+            account_id: Some("acc-studio".to_string()),
+            has_credentials: true,
+            ..Default::default()
+        };
+        let personal = AuthInfo {
+            email: Some("mira@example.com".to_string()),
+            account_id: Some("acc-personal".to_string()),
+            has_credentials: true,
+            ..Default::default()
+        };
+        let empty = AuthInfo::default();
+        assert!(auth_matches_profile(&studio, &studio_refreshed));
+        assert!(!auth_matches_profile(&studio, &personal));
+        assert!(!auth_matches_profile(&studio, &empty));
+        assert!(auth_matches_profile(&empty, &studio));
     }
 
     #[cfg(windows)]
