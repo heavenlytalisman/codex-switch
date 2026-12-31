@@ -586,6 +586,14 @@ mod win32 {
         ) -> i32;
         fn GetFileAttributesW(file_name: *const u16) -> u32;
         fn GetModuleHandleW(module_name: *const u16) -> isize;
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+
+    pub fn attach_parent_console() {
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 
     #[link(name = "user32")]
@@ -596,8 +604,12 @@ mod win32 {
         fn EnumWindows(enum_func: EnumWindowsProc, lparam: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsZoomed(hwnd: isize) -> i32;
+        fn GetWindowTextLengthW(hwnd: isize) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
         fn SetWindowPos(
             hwnd: isize,
             hwnd_insert_after: isize,
@@ -682,6 +694,123 @@ mod win32 {
             show_cmd: i32,
         ) -> isize;
         fn Shell_NotifyIconW(message: u32, data: *const NOTIFYICONDATAW) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const [u8; 16],
+            outer: *mut core::ffi::c_void,
+            clsctx: u32,
+            riid: *const [u8; 16],
+            out: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: usize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    pub fn pick_metadata_file(save: bool) -> Option<PathBuf> {
+        let mut buf = [0u16; 1024];
+        if save {
+            let def = to_wide("codex-switch-metadata.txt");
+            let n = def.len().min(buf.len());
+            buf[..n].copy_from_slice(&def[..n]);
+        }
+        // Double-NUL-terminated filter: "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0"
+        let filter: Vec<u16> = "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title = to_wide(if save {
+            "Export profile metadata"
+        } else {
+            "Import profile metadata"
+        });
+        let def_ext = to_wide("txt");
+        const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: 0,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: buf.as_mut_ptr(),
+            n_max_file: buf.len() as u32,
+            lpstr_file_title: ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_NOCHANGEDIR
+                | OFN_PATHMUSTEXIST
+                | if save {
+                    OFN_OVERWRITEPROMPT
+                } else {
+                    OFN_FILEMUSTEXIST
+                },
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: ptr::null(),
+            pv_reserved: ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+        let ok = unsafe {
+            if save {
+                GetSaveFileNameW(&mut ofn)
+            } else {
+                GetOpenFileNameW(&mut ofn)
+            }
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path_str = String::from_utf16_lossy(&buf[..nul]);
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path_str))
+        }
     }
 
     #[link(name = "winhttp")]
@@ -833,7 +962,7 @@ mod win32 {
         attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
 
-    pub fn cred_read_raw(target: &str) -> Result<Option<ZeroizingBuf>, String> {
+    pub fn cred_read_with_user(target: &str) -> Result<Option<(String, ZeroizingBuf)>, String> {
         let wide = to_wide(target);
         let mut pcred: *mut CREDENTIALW = ptr::null_mut();
         let ok = unsafe { CredReadW(wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut pcred) };
@@ -849,19 +978,32 @@ mod win32 {
         }
         unsafe {
             let cred = &*pcred;
-            let out = if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
-                Ok(Some(ZeroizingBuf::new(Vec::new())))
+            let user = if cred.user_name.is_null() {
+                String::new()
+            } else {
+                let mut len = 0usize;
+                while *cred.user_name.add(len) != 0 {
+                    len += 1;
+                }
+                String::from_utf16_lossy(std::slice::from_raw_parts(cred.user_name, len))
+            };
+            let buf = if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+                ZeroizingBuf::new(Vec::new())
             } else {
                 let len = cred.credential_blob_size as usize;
                 let bytes = std::slice::from_raw_parts(cred.credential_blob, len).to_vec();
-                Ok(Some(ZeroizingBuf::new(bytes)))
+                ZeroizingBuf::new(bytes)
             };
             CredFree(pcred as *mut core::ffi::c_void);
-            out
+            Ok(Some((user, buf)))
         }
     }
 
-    pub fn cred_write_raw(target: &str, data: &[u8]) -> Result<(), String> {
+    pub fn cred_read_raw(target: &str) -> Result<Option<ZeroizingBuf>, String> {
+        Ok(cred_read_with_user(target)?.map(|(_, b)| b))
+    }
+
+    pub fn cred_write_with_user(target: &str, user_name: &str, data: &[u8]) -> Result<(), String> {
         if data.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE {
             return Err(format!(
                 "credential blob too large ({} > {})",
@@ -871,7 +1013,7 @@ mod win32 {
         }
         let blob_size = u32::try_from(data.len()).map_err(|_| "blob size overflow".to_string())?;
         let mut wide_target = to_wide(target);
-        let mut wide_user = to_wide("codex-switch");
+        let mut wide_user = to_wide(user_name);
         let mut buf = ZeroizingBuf::new(data.to_vec());
         let blob_ptr = if buf.0.is_empty() {
             ptr::null_mut()
@@ -898,6 +1040,10 @@ mod win32 {
             return Err(format!("CredWriteW failed (code {err})"));
         }
         Ok(())
+    }
+
+    pub fn cred_write_raw(target: &str, data: &[u8]) -> Result<(), String> {
+        cred_write_with_user(target, "codex-switch", data)
     }
 
     pub fn cred_delete_raw(target: &str) -> Result<bool, String> {
@@ -1027,6 +1173,157 @@ mod win32 {
             CloseHandle(snap);
         }
         RunningCodex { pids, has_desktop }
+    }
+
+    pub fn detect_antigravity_pids(sync_ide: bool) -> Vec<u32> {
+        let mut pids = Vec::new();
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return pids;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dw_size: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let nul = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+            if name.eq_ignore_ascii_case("Antigravity.exe")
+                || (sync_ide && name.eq_ignore_ascii_case("Antigravity IDE.exe"))
+            {
+                pids.push(entry.th32_process_id);
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+        pids
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct CapturedWindow {
+        pub rect: RECT,
+        pub maximized: bool,
+        pub desktop_num: Option<usize>,
+    }
+
+    #[repr(C)]
+    struct VirtualDesktopManagerVtbl {
+        _query_interface: usize,
+        _add_ref: usize,
+        release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+        _is_window_on_current: usize,
+        get_window_desktop_id:
+            unsafe extern "system" fn(*mut core::ffi::c_void, isize, *mut [u8; 16]) -> i32,
+    }
+
+    #[repr(C)]
+    struct VirtualDesktopManager {
+        vtbl: *const VirtualDesktopManagerVtbl,
+    }
+
+    fn window_desktop_id(hwnd: isize) -> Option<[u8; 16]> {
+        const CLSID_VDM: [u8; 16] = [
+            0x86, 0x90, 0x50, 0xAA, 0xA9, 0x5C, 0x25, 0x4C, 0x8F, 0x95, 0x58, 0x9D, 0x3C, 0x07,
+            0xB4, 0x8A,
+        ];
+        const IID_VDM: [u8; 16] = [
+            0xFF, 0x92, 0xCD, 0xA5, 0xBE, 0x29, 0x4C, 0x45, 0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB,
+            0x3F, 0x1B,
+        ];
+        unsafe {
+            let hr = CoInitializeEx(ptr::null_mut(), 0x2);
+            let mut raw: *mut core::ffi::c_void = ptr::null_mut();
+            let created = CoCreateInstance(&CLSID_VDM, ptr::null_mut(), 0x1, &IID_VDM, &mut raw);
+            let mut out = None;
+            if created == 0 && !raw.is_null() {
+                let vdm = raw as *mut VirtualDesktopManager;
+                let mut guid = [0u8; 16];
+                if ((*(*vdm).vtbl).get_window_desktop_id)(raw, hwnd, &mut guid) == 0
+                    && guid != [0u8; 16]
+                {
+                    out = Some(guid);
+                }
+                ((*(*vdm).vtbl).release)(raw);
+            }
+            if hr == 0 || hr == 1 {
+                CoUninitialize();
+            }
+            out
+        }
+    }
+
+    fn virtual_desktop_number(id: &[u8; 16]) -> Option<usize> {
+        const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+        const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
+        let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
+        let value = to_wide("VirtualDesktopIDs");
+        let mut buf = [0u8; 16 * 32];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_BINARY,
+                ptr::null_mut(),
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut len,
+            )
+        };
+        if ok != 0 {
+            return None;
+        }
+        buf[..len as usize]
+            .chunks_exact(16)
+            .position(|c| c == id)
+            .map(|i| i + 1)
+    }
+
+    pub fn capture_windows_for_pids(pids: &[u32]) -> Vec<(isize, CapturedWindow)> {
+        find_codex_windows(pids)
+            .into_iter()
+            .filter(|(hwnd, r)| r.is_valid() && unsafe { GetWindowTextLengthW(*hwnd) > 0 })
+            .map(|(hwnd, rect)| {
+                let maximized = unsafe { IsZoomed(hwnd) != 0 };
+                let desktop_num = window_desktop_id(hwnd).and_then(|g| virtual_desktop_number(&g));
+                (
+                    hwnd,
+                    CapturedWindow {
+                        rect,
+                        maximized,
+                        desktop_num,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub fn apply_captured_window(hwnd: isize, win: &CapturedWindow) {
+        if hwnd == 0 || !win.rect.is_valid() {
+            return;
+        }
+        restore_window_rect(hwnd, win.rect);
+        if win.maximized {
+            const SW_MAXIMIZE: i32 = 3;
+            unsafe {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
     }
 
     struct EnumState<'a> {
@@ -1259,22 +1556,49 @@ mod win32 {
         }
     }
 
-    // --- System Tray Icon + Balloon Alerts ---
+    // --- System Tray Icon + Quick-Switch Menu + Global Hotkey + Balloon Alerts ---
 
     #[derive(Clone, Debug)]
     pub enum TrayEvent {
         OpenWindow,
         RefreshNow,
         QuitApp,
+        SwitchCodex(String),
+        SwitchAgy(String),
     }
+
+    #[derive(Clone, Default)]
+    pub struct TrayMenuState {
+        pub codex: Vec<(String, String, bool)>, // (id, display_text, is_active)
+        pub agy: Vec<(String, String, bool)>,
+        pub show_agy: bool,
+    }
+
+    const WM_HOTKEY: u32 = 0x0312;
+    const WM_APP_SET_HOTKEY: u32 = 0x8002;
+    const HOTKEY_ID: i32 = 1;
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const VK_S: u32 = 0x53;
+    const MF_GRAYED: u32 = 0x0001;
+    const MF_CHECKED: u32 = 0x0008;
+    const MENU_CODEX_BASE: usize = 2000;
+    const MENU_AGY_BASE: usize = 3000;
 
     static TRAY_TX: std::sync::Mutex<Option<mpsc::Sender<TrayEvent>>> =
         std::sync::Mutex::new(None);
     static TRAY_CTX: std::sync::Mutex<Option<egui::Context>> = std::sync::Mutex::new(None);
+    static TRAY_MENU: std::sync::Mutex<Option<TrayMenuState>> = std::sync::Mutex::new(None);
 
     pub fn set_tray_egui_ctx(ctx: egui::Context) {
         if let Ok(mut guard) = TRAY_CTX.lock() {
             *guard = Some(ctx);
+        }
+    }
+
+    pub fn set_tray_menu_state(state: TrayMenuState) {
+        if let Ok(mut guard) = TRAY_MENU.lock() {
+            *guard = Some(state);
         }
     }
 
@@ -1298,6 +1622,20 @@ mod win32 {
         lparam: isize,
     ) -> isize {
         match msg {
+            WM_HOTKEY => {
+                if wparam == HOTKEY_ID as usize {
+                    focus_main_window();
+                    emit_tray_event(TrayEvent::OpenWindow);
+                }
+                0
+            }
+            WM_APP_SET_HOTKEY => {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                if wparam != 0 {
+                    let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_S);
+                }
+                0
+            }
             WM_TRAY => {
                 let event = (lparam as usize) & 0xFFFF;
                 if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
@@ -1306,13 +1644,42 @@ mod win32 {
                 } else if event == WM_RBUTTONUP {
                     let menu = CreatePopupMenu();
                     if menu != 0 {
+                        let state = TRAY_MENU
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .unwrap_or_default();
+
+                        if !state.codex.is_empty() {
+                            let hdr = to_wide("Codex");
+                            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
+                            for (i, (_, text, active)) in state.codex.iter().take(20).enumerate() {
+                                let w = to_wide(text);
+                                let flags = MF_STRING | if *active { MF_CHECKED } else { 0 };
+                                AppendMenuW(menu, flags, MENU_CODEX_BASE + i, w.as_ptr());
+                            }
+                            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                        }
+
+                        if state.show_agy && !state.agy.is_empty() {
+                            let hdr = to_wide("Antigravity");
+                            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
+                            for (i, (_, text, active)) in state.agy.iter().take(20).enumerate() {
+                                let w = to_wide(text);
+                                let flags = MF_STRING | if *active { MF_CHECKED } else { 0 };
+                                AppendMenuW(menu, flags, MENU_AGY_BASE + i, w.as_ptr());
+                            }
+                            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                        }
+
+                        let refresh = to_wide("Refresh Codex usage");
                         let open = to_wide("Open Codex Switch");
-                        let refresh = to_wide("Refresh usage");
                         let quit = to_wide("Quit");
-                        AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
                         AppendMenuW(menu, MF_STRING, MENU_REFRESH, refresh.as_ptr());
+                        AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
                         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                         AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
+
                         let mut pt = POINT::default();
                         GetCursorPos(&mut pt);
                         SetForegroundWindow(hwnd);
@@ -1343,11 +1710,36 @@ mod win32 {
                     MENU_QUIT => {
                         emit_tray_event(TrayEvent::QuitApp);
                     }
+                    n if (MENU_CODEX_BASE..MENU_AGY_BASE).contains(&n) => {
+                        let idx = n - MENU_CODEX_BASE;
+                        if let Some((name, _, active)) = TRAY_MENU
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|s| s.codex.get(idx).cloned()))
+                        {
+                            if !active {
+                                emit_tray_event(TrayEvent::SwitchCodex(name));
+                            }
+                        }
+                    }
+                    n if n >= MENU_AGY_BASE => {
+                        let idx = n - MENU_AGY_BASE;
+                        if let Some((name, _, active)) = TRAY_MENU
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|s| s.agy.get(idx).cloned()))
+                        {
+                            if !active {
+                                emit_tray_event(TrayEvent::SwitchAgy(name));
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 0
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
                 PostQuitMessage(0);
                 0
             }
@@ -1361,7 +1753,7 @@ mod win32 {
     }
 
     impl TrayController {
-        pub fn start(tx: mpsc::Sender<TrayEvent>) -> Option<Self> {
+        pub fn start(tx: mpsc::Sender<TrayEvent>, hotkey_enabled: bool) -> Option<Self> {
             if let Ok(mut guard) = TRAY_TX.lock() {
                 *guard = Some(tx);
             }
@@ -1400,6 +1792,9 @@ mod win32 {
                     let _ = ready_tx.send(None);
                     return;
                 }
+                if hotkey_enabled {
+                    let _ = RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_S);
+                }
                 // Load embedded icon resource #1 from assets/app.rc
                 let icon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTSIZE);
                 let mut nid = Self::make_nid(hwnd, icon);
@@ -1414,10 +1809,17 @@ mod win32 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
             });
             let (hwnd, icon) = ready_rx.recv_timeout(Duration::from_secs(2)).ok()??;
             Some(Self { hwnd, icon })
+        }
+
+        pub fn set_hotkey(&self, enabled: bool) {
+            unsafe {
+                PostMessageW(self.hwnd, WM_APP_SET_HOTKEY, if enabled { 1 } else { 0 }, 0);
+            }
         }
 
         fn make_nid(hwnd: isize, icon: isize) -> NOTIFYICONDATAW {
@@ -1932,6 +2334,721 @@ mod unix_sys {
 }
 
 // ---------------------------------------------------------------------------
+// Antigravity Profile Backend (merged from heavenlytalisman/agy-switch)
+// ---------------------------------------------------------------------------
+
+mod agy {
+    use super::*;
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    const LIVE_CRED_TARGETS: [&str; 2] = ["gemini:antigravity-unified", "gemini:antigravity"];
+    #[cfg_attr(not(windows), allow(dead_code))]
+    const SNAPSHOT_PREFIX: &str = "antigravity-launcher:";
+
+    #[derive(Clone, Debug)]
+    pub struct AgyProfile {
+        pub name: String,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub dir: PathBuf,
+        pub account: String,
+        pub login: Option<String>,
+        pub label: String,
+        pub note: String,
+        pub last_used: Option<SystemTime>,
+    }
+
+    impl AgyProfile {
+        pub fn email_display(&self) -> &str {
+            self.login
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(self.account.as_str())
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub struct AgySnapshot {
+        pub user: String,
+        pub email: String,
+        pub blob: ZeroizingBuf,
+    }
+
+    pub fn strip_antigravity_prefix(name: &str) -> Option<&str> {
+        const PREFIX: &str = "Antigravity";
+        name.get(..PREFIX.len())
+            .filter(|p| p.eq_ignore_ascii_case(PREFIX))
+            .map(|_| &name[PREFIX.len()..])
+    }
+
+    pub fn is_launchable(name: &str) -> bool {
+        strip_antigravity_prefix(name)
+            .map(|rest| rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+    }
+
+    pub fn profile_order(name: &str) -> (u8, u32) {
+        match strip_antigravity_prefix(name) {
+            Some("") => (0, 0),
+            Some(rest) => (1, rest.parse::<u32>().unwrap_or(u32::MAX)),
+            None => (1, u32::MAX),
+        }
+    }
+
+    pub fn next_profile_name(profiles: &[AgyProfile]) -> String {
+        let max = profiles
+            .iter()
+            .filter_map(|p| {
+                strip_antigravity_prefix(&p.name)
+                    .filter(|r| !r.is_empty())
+                    .and_then(|r| r.parse::<u32>().ok())
+            })
+            .max()
+            .unwrap_or(1);
+        format!("Antigravity{}", max + 1)
+    }
+
+    pub fn format_relative_time(when: SystemTime, now: SystemTime) -> String {
+        let secs = now.duration_since(when).unwrap_or_default().as_secs();
+        if secs < 60 {
+            "just now".to_string()
+        } else if secs < 3600 {
+            format!("{}m ago", secs / 60)
+        } else if secs < 86400 {
+            format!("{}h ago", secs / 3600)
+        } else {
+            format!("{}d ago", secs / 86400)
+        }
+    }
+
+    pub fn json_string_value(raw: &str, quoted_key: &str) -> Option<String> {
+        let after_key = &raw[raw.find(quoted_key)? + quoted_key.len()..];
+        let after_colon = after_key[after_key.find(':')? + 1..].trim_start();
+        let value = after_colon.strip_prefix('"')?;
+        let end = value.find('"')?;
+        Some(value[..end].to_string())
+    }
+
+    pub fn account_from_storage(raw: &str) -> Option<String> {
+        json_string_value(raw, "\"agy.onboarding.lastLoginUsername\"")
+    }
+
+    pub fn cred_email(blob: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(blob);
+        json_string_value(&text, "\"id_token_email\"")
+    }
+
+    pub fn state_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            let local = env::var("LOCALAPPDATA").ok().filter(|v| !v.trim().is_empty())?;
+            let p = PathBuf::from(local);
+            p.is_absolute().then(|| p.join("AntigravityLauncher"))
+        }
+        #[cfg(not(windows))]
+        {
+            let home = env::var("HOME").ok().filter(|v| !v.trim().is_empty())?;
+            let p = PathBuf::from(home);
+            p.is_absolute().then(|| p.join(".local").join("share").join("AntigravityLauncher"))
+        }
+    }
+
+    pub fn labels_file() -> Option<PathBuf> {
+        Some(state_dir()?.join("labels.txt"))
+    }
+
+    pub fn notes_file() -> Option<PathBuf> {
+        Some(state_dir()?.join("notes.txt"))
+    }
+
+    pub fn order_file() -> Option<PathBuf> {
+        Some(state_dir()?.join("order.txt"))
+    }
+
+    pub fn active_file() -> Option<PathBuf> {
+        Some(state_dir()?.join("active.txt"))
+    }
+
+    pub fn peek_active() -> Option<String> {
+        let name = fs::read_to_string(active_file()?).ok()?.trim().to_string();
+        is_launchable(&name).then_some(name)
+    }
+
+    pub fn set_active(profile: &str) {
+        if let Some(dir) = state_dir() {
+            let _ = fs::create_dir_all(&dir).and_then(|_| fs::write(dir.join("active.txt"), profile));
+        }
+    }
+
+    pub fn clear_active() {
+        if let Some(path) = active_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn read_labels() -> BTreeMap<String, String> {
+        labels_file().map(|p| load_kv_map(&p)).unwrap_or_default()
+    }
+
+    pub fn write_label(profile: &str, raw_label: &str) -> Result<(), String> {
+        let path = labels_file().ok_or_else(|| "AntigravityLauncher state dir unavailable".to_string())?;
+        let mut labels = read_labels();
+        let label = sanitize_label(raw_label);
+        if label.is_empty() || label == profile {
+            labels.remove(profile);
+        } else {
+            labels.insert(profile.to_string(), label);
+        }
+        save_kv_map(&path, &labels)
+    }
+
+    pub fn read_notes() -> BTreeMap<String, String> {
+        notes_file().map(|p| load_kv_map(&p)).unwrap_or_default()
+    }
+
+    pub fn write_note(profile: &str, raw_note: &str) -> Result<(), String> {
+        let path = notes_file().ok_or_else(|| "AntigravityLauncher state dir unavailable".to_string())?;
+        let mut notes = read_notes();
+        let note = sanitize_label(raw_note);
+        if note.is_empty() {
+            notes.remove(profile);
+        } else {
+            notes.insert(profile.to_string(), note);
+        }
+        save_kv_map(&path, &notes)
+    }
+
+    pub fn read_order() -> Vec<String> {
+        order_file().map(|p| load_order(&p)).unwrap_or_default()
+    }
+
+    pub fn write_order(order: &[String]) {
+        if let Some(path) = order_file() {
+            save_order(&path, order);
+        }
+    }
+
+    #[cfg(windows)]
+    fn snapshot_target(profile: &str) -> String {
+        format!("{SNAPSHOT_PREFIX}{profile}")
+    }
+
+    #[cfg(windows)]
+    pub fn cred_read_live() -> Option<AgySnapshot> {
+        LIVE_CRED_TARGETS.iter().find_map(|target| {
+            let (user, blob) = win32::cred_read_with_user(target).ok()??;
+            if blob.is_empty() {
+                return None;
+            }
+            let email = cred_email(blob.as_slice()).unwrap_or_default();
+            Some(AgySnapshot { user, email, blob })
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn cred_read_live() -> Option<AgySnapshot> {
+        None
+    }
+
+    #[cfg(windows)]
+    pub fn cred_write_live(snap: &AgySnapshot) -> bool {
+        let primary = win32::cred_write_with_user(LIVE_CRED_TARGETS[0], &snap.user, snap.blob.as_slice()).is_ok();
+        let legacy = win32::cred_write_with_user(LIVE_CRED_TARGETS[1], &snap.user, snap.blob.as_slice()).is_ok();
+        primary || legacy
+    }
+
+    #[cfg(windows)]
+    pub fn clear_live_credential() {
+        for target in LIVE_CRED_TARGETS {
+            let _ = win32::cred_delete_raw(target);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn clear_live_credential() {}
+
+    #[cfg(windows)]
+    pub fn read_snapshot(profile: &str) -> Option<AgySnapshot> {
+        let target = snapshot_target(profile);
+        let (user, blob) = win32::cred_read_with_user(&target).ok()??;
+        if blob.is_empty() {
+            return None;
+        }
+        let email = cred_email(blob.as_slice()).unwrap_or_default();
+        Some(AgySnapshot { user, email, blob })
+    }
+
+    #[cfg(not(windows))]
+    pub fn read_snapshot(_profile: &str) -> Option<AgySnapshot> {
+        None
+    }
+
+    #[cfg(windows)]
+    pub fn snapshot_live_credential(profile: &str) -> Result<(), String> {
+        if !is_launchable(profile) {
+            return Err("Invalid Antigravity profile name".to_string());
+        }
+        let snap = cred_read_live().ok_or_else(|| "No live Antigravity login found".to_string())?;
+        win32::cred_write_with_user(&snapshot_target(profile), &snap.user, snap.blob.as_slice())
+    }
+
+    #[cfg(not(windows))]
+    pub fn snapshot_live_credential(_profile: &str) -> Result<(), String> {
+        Err("Antigravity switching is currently Windows-only".to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn restore_snapshot(profile: &str) -> bool {
+        read_snapshot(profile).is_some_and(|snap| cred_write_live(&snap))
+    }
+
+    #[cfg(not(windows))]
+    pub fn restore_snapshot(_profile: &str) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    pub fn delete_snapshot(profile: &str) {
+        let _ = win32::cred_delete_raw(&snapshot_target(profile));
+    }
+
+    #[cfg(not(windows))]
+    pub fn delete_snapshot(_profile: &str) {}
+
+    pub fn should_clear_live_for_unsaved(profile_account: &str, live: Option<&AgySnapshot>) -> bool {
+        let Some(snap) = live else {
+            return false;
+        };
+        snap.email.is_empty() || !snap.email.eq_ignore_ascii_case(profile_account)
+    }
+
+    fn is_real_profile_dir(dir: &Path) -> bool {
+        dir.join("app_storage.json").exists()
+            || dir.join("Preferences").exists()
+            || dir.join("Local State").exists()
+    }
+
+    fn read_account(dir: &Path) -> Option<String> {
+        let raw = fs::read_to_string(dir.join("app_storage.json")).ok()?;
+        account_from_storage(&raw)
+    }
+
+    fn read_last_used(dir: &Path) -> Option<SystemTime> {
+        const MARKERS: [&str; 4] = [
+            "app_storage.json",
+            "Preferences",
+            "window_state.json",
+            "logs/main.log",
+        ];
+        MARKERS
+            .iter()
+            .filter_map(|rel| fs::metadata(dir.join(rel)).ok()?.modified().ok())
+            .max()
+    }
+
+    fn filter_phantom_default(profiles: &mut Vec<AgyProfile>, labels: &BTreeMap<String, String>) {
+        let has_numbered = profiles
+            .iter()
+            .any(|p| strip_antigravity_prefix(&p.name).is_some_and(|r| !r.is_empty()));
+        if !has_numbered {
+            return;
+        }
+        let numbered_accounts: Vec<String> = profiles
+            .iter()
+            .filter(|p| strip_antigravity_prefix(&p.name).is_some_and(|r| !r.is_empty()))
+            .map(|p| p.account.to_ascii_lowercase())
+            .collect();
+        profiles.retain(|p| {
+            let is_bare_default = strip_antigravity_prefix(&p.name) == Some("");
+            if !is_bare_default || p.login.is_some() || labels.contains_key(&p.name) {
+                return true;
+            }
+            let acc = p.account.to_ascii_lowercase();
+            acc != "(not signed in)" && !numbered_accounts.contains(&acc)
+        });
+    }
+
+    #[cfg(windows)]
+    pub fn discover_profiles() -> Vec<AgyProfile> {
+        let Ok(appdata) = env::var("APPDATA") else {
+            return Vec::new();
+        };
+        let appdata_path = PathBuf::from(&appdata);
+        if !appdata_path.is_absolute() {
+            return Vec::new();
+        }
+        let labels = read_labels();
+        let notes = read_notes();
+        let order = read_order();
+        let mut profiles = Vec::new();
+        if let Ok(entries) = fs::read_dir(&appdata_path) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !is_launchable(&name) {
+                    continue;
+                }
+                let dir = entry.path();
+                let login = read_snapshot(&name)
+                    .map(|s| s.email)
+                    .filter(|e| !e.is_empty());
+                if !is_real_profile_dir(&dir) && login.is_none() {
+                    continue;
+                }
+                let account = read_account(&dir).unwrap_or_else(|| "(not signed in)".to_string());
+                let label = labels
+                    .get(&name)
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| name.clone());
+                let note = notes.get(&name).cloned().unwrap_or_default();
+                let last_used = read_last_used(&dir);
+                profiles.push(AgyProfile {
+                    name,
+                    dir,
+                    account,
+                    login,
+                    label,
+                    note,
+                    last_used,
+                });
+            }
+        }
+        profiles.sort_by_key(|p| profile_order(&p.name));
+        filter_phantom_default(&mut profiles, &labels);
+        if !order.is_empty() {
+            profiles.sort_by_key(|p| {
+                order
+                    .iter()
+                    .position(|n| n == &p.name)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        profiles
+    }
+
+    #[cfg(not(windows))]
+    pub fn discover_profiles() -> Vec<AgyProfile> {
+        let Some(cfg_root) = linux_config_root() else {
+            return Vec::new();
+        };
+        let labels = read_labels();
+        let notes = read_notes();
+        let order = read_order();
+        let mut profiles = Vec::new();
+        if let Ok(entries) = fs::read_dir(&cfg_root) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !is_launchable(&name) {
+                    continue;
+                }
+                let dir = entry.path();
+                let login = read_snapshot(&name)
+                    .map(|s| s.email)
+                    .filter(|e| !e.is_empty());
+                if !is_real_profile_dir(&dir) && login.is_none() {
+                    continue;
+                }
+                let account = read_account(&dir).unwrap_or_else(|| "(not signed in)".to_string());
+                let label = labels
+                    .get(&name)
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| name.clone());
+                let note = notes.get(&name).cloned().unwrap_or_default();
+                let last_used = read_last_used(&dir);
+                profiles.push(AgyProfile {
+                    name,
+                    dir,
+                    account,
+                    login,
+                    label,
+                    note,
+                    last_used,
+                });
+            }
+        }
+        profiles.sort_by_key(|p| profile_order(&p.name));
+        filter_phantom_default(&mut profiles, &labels);
+        if !order.is_empty() {
+            profiles.sort_by_key(|p| {
+                order
+                    .iter()
+                    .position(|n| n == &p.name)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        profiles
+    }
+
+    #[cfg(not(windows))]
+    fn linux_config_root() -> Option<PathBuf> {
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+            let p = PathBuf::from(xdg.trim());
+            if p.is_absolute() {
+                return Some(p);
+            }
+        }
+        let home = env::var("HOME").ok().filter(|v| !v.trim().is_empty())?;
+        let p = PathBuf::from(home);
+        p.is_absolute().then(|| p.join(".config"))
+    }
+
+    #[cfg(windows)]
+    pub fn profile_dir(name: &str) -> Option<PathBuf> {
+        if !is_launchable(name) {
+            return None;
+        }
+        let appdata = env::var("APPDATA").ok().filter(|v| !v.trim().is_empty())?;
+        let p = PathBuf::from(appdata);
+        p.is_absolute().then(|| p.join(name))
+    }
+
+    #[cfg(not(windows))]
+    pub fn profile_dir(name: &str) -> Option<PathBuf> {
+        if !is_launchable(name) {
+            return None;
+        }
+        Some(linux_config_root()?.join(name))
+    }
+
+    pub fn remove_profile_data(name: &str) -> Result<(), String> {
+        let dir = profile_dir(name).ok_or_else(|| "Invalid Antigravity profile name".to_string())?;
+        safe_remove_path(&dir)?;
+        delete_snapshot(name);
+        let _ = write_label(name, "");
+        let _ = write_note(name, "");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn require_exe() -> Result<PathBuf, String> {
+        let local = env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "LOCALAPPDATA not set".to_string())?;
+        let exe = PathBuf::from(local)
+            .join("Programs")
+            .join("Antigravity")
+            .join("Antigravity.exe");
+        if exe.is_file() {
+            Ok(exe)
+        } else {
+            Err(format!("Antigravity.exe not found at {}", exe.display()))
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn launch_dir(dir: &Path) -> Result<(), String> {
+        let exe = require_exe()?;
+        Command::new(&exe)
+            .arg(format!("--user-data-dir={}", dir.display()))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch Antigravity: {e}"))
+    }
+
+    #[cfg(not(windows))]
+    pub fn launch_dir(dir: &Path) -> Result<(), String> {
+        let cmd = env::var("ANTIGRAVITY_CMD")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "antigravity".to_string());
+        Command::new(&cmd)
+            .arg(format!("--user-data-dir={}", dir.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch Antigravity ({cmd}): {e}"))
+    }
+
+    #[cfg(unix)]
+    pub fn detect_pids(sync_ide: bool) -> Vec<u32> {
+        let self_pid = std::process::id();
+        let mut pids = Vec::new();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return pids;
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let comm = fs::read_to_string(entry.path().join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if comm == "antigravity" || (sync_ide && comm == "antigravity-ide") {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+
+    #[cfg(windows)]
+    pub fn is_running(sync_ide: bool) -> bool {
+        !win32::detect_antigravity_pids(sync_ide).is_empty()
+    }
+
+    #[cfg(unix)]
+    pub fn is_running(sync_ide: bool) -> bool {
+        !detect_pids(sync_ide).is_empty()
+    }
+
+    #[cfg(windows)]
+    pub fn has_existing_install_or_data() -> bool {
+        state_dir().is_some_and(|d| d.exists()) || require_exe().is_ok()
+    }
+
+    #[cfg(not(windows))]
+    pub fn has_existing_install_or_data() -> bool {
+        state_dir().is_some_and(|d| d.exists())
+            || linux_config_root().is_some_and(|r| r.join("Antigravity").exists())
+    }
+
+    pub fn count_local_sessions() -> usize {
+        let home = env::var("USERPROFILE")
+            .or_else(|_| env::var("HOME"))
+            .ok()
+            .map(PathBuf::from);
+        let Some(conv_dir) = home.map(|h| h.join(".gemini").join("antigravity").join("conversations"))
+        else {
+            return 0;
+        };
+        fs::read_dir(conv_dir)
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0)
+    }
+}
+
+fn count_codex_sessions(codex_home: &Path) -> usize {
+    fn walk(dir: &Path, depth: u8) -> usize {
+        if depth > 4 {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += walk(&p, depth + 1);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                total += 1;
+            }
+        }
+        total
+    }
+    walk(&codex_home.join("sessions"), 0)
+}
+
+fn encode_metadata_bundle(
+    codex_labels: &BTreeMap<String, String>,
+    codex_notes: &BTreeMap<String, String>,
+    codex_order: &[String],
+    agy_labels: &BTreeMap<String, String>,
+    agy_notes: &BTreeMap<String, String>,
+    agy_order: &[String],
+) -> String {
+    let mut out = String::from("# Codex Switch metadata backup (no credentials or tokens)\n");
+    for (k, v) in codex_labels {
+        out.push_str(&format!("codex.label.{k}={}\n", sanitize_label(v)));
+    }
+    for (k, v) in codex_notes {
+        out.push_str(&format!("codex.note.{k}={}\n", sanitize_label(v)));
+    }
+    if !codex_order.is_empty() {
+        out.push_str(&format!("codex.order={}\n", codex_order.join(",")));
+    }
+    for (k, v) in agy_labels {
+        out.push_str(&format!("agy.label.{k}={}\n", sanitize_label(v)));
+    }
+    for (k, v) in agy_notes {
+        out.push_str(&format!("agy.note.{k}={}\n", sanitize_label(v)));
+    }
+    if !agy_order.is_empty() {
+        out.push_str(&format!("agy.order={}\n", agy_order.join(",")));
+    }
+    out
+}
+
+fn apply_metadata_bundle(
+    content: &str,
+    codex_labels: &mut BTreeMap<String, String>,
+    codex_notes: &mut BTreeMap<String, String>,
+    codex_order: &mut Vec<String>,
+    agy_labels: &mut BTreeMap<String, String>,
+    agy_notes: &mut BTreeMap<String, String>,
+    agy_order: &mut Vec<String>,
+) -> usize {
+    let mut imported = 0usize;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = sanitize_label(v);
+        if let Some(id) = k.strip_prefix("codex.label.") {
+            if validate_profile_name(id).is_ok() && !v.is_empty() {
+                codex_labels.insert(id.to_string(), v);
+                imported += 1;
+            }
+        } else if let Some(id) = k.strip_prefix("codex.note.") {
+            if validate_profile_name(id).is_ok() && !v.is_empty() {
+                codex_notes.insert(id.to_string(), v);
+                imported += 1;
+            }
+        } else if k == "codex.order" {
+            let list: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| validate_profile_name(s).is_ok())
+                .map(str::to_string)
+                .collect();
+            if !list.is_empty() {
+                *codex_order = list;
+                imported += 1;
+            }
+        } else if let Some(id) = k.strip_prefix("agy.label.") {
+            if agy::is_launchable(id) && !v.is_empty() {
+                agy_labels.insert(id.to_string(), v);
+                imported += 1;
+            }
+        } else if let Some(id) = k.strip_prefix("agy.note.") {
+            if agy::is_launchable(id) && !v.is_empty() {
+                agy_notes.insert(id.to_string(), v);
+                imported += 1;
+            }
+        } else if k == "agy.order" {
+            let list: Vec<String> = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| agy::is_launchable(s))
+                .map(str::to_string)
+                .collect();
+            if !list.is_empty() {
+                *agy_order = list;
+                imported += 1;
+            }
+        }
+    }
+    imported
+}
+
+// ---------------------------------------------------------------------------
 // Chunked Credential Store (DPAPI via Windows Credential Manager)
 // ---------------------------------------------------------------------------
 
@@ -2292,6 +3409,9 @@ struct AppSettings {
     start_minimized: bool,
     ui_scale_pct: u8, // 80 / 85 / 90 / 100
     theme_mode: ThemeMode,
+    show_antigravity: bool,
+    sync_agy_ide: bool,
+    global_hotkey: bool,
 }
 
 impl Default for AppSettings {
@@ -2305,6 +3425,9 @@ impl Default for AppSettings {
             start_minimized: false,
             ui_scale_pct: 100,
             theme_mode: ThemeMode::Dark,
+            show_antigravity: false,
+            sync_agy_ide: true,
+            global_hotkey: false,
         }
     }
 }
@@ -2312,35 +3435,44 @@ impl Default for AppSettings {
 impl AppSettings {
     fn load(path: &Path) -> Self {
         let mut s = Self::default();
-        let Ok(content) = fs::read_to_string(path) else {
-            return s;
-        };
-        for line in content.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                match k.trim() {
-                    "auto_poll" => s.auto_poll = v.trim() == "1",
-                    "auto_reset" => s.auto_reset = v.trim() == "1",
-                    "low_alert_pct" => {
-                        if let Ok(n) = v.trim().parse::<u8>() {
-                            if n <= 50 {
-                                s.low_alert_pct = n;
+        let mut has_agy_key = false;
+        if let Ok(content) = fs::read_to_string(path) {
+            for line in content.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "auto_poll" => s.auto_poll = v.trim() == "1",
+                        "auto_reset" => s.auto_reset = v.trim() == "1",
+                        "low_alert_pct" => {
+                            if let Ok(n) = v.trim().parse::<u8>() {
+                                if n <= 50 {
+                                    s.low_alert_pct = n;
+                                }
                             }
                         }
-                    }
-                    "tray_enabled" => s.tray_enabled = v.trim() == "1",
-                    "close_to_tray" => s.close_to_tray = v.trim() == "1",
-                    "start_minimized" => s.start_minimized = v.trim() == "1",
-                    "ui_scale_pct" => {
-                        if let Ok(n) = v.trim().parse::<u8>() {
-                            if (75..=125).contains(&n) {
-                                s.ui_scale_pct = n;
+                        "tray_enabled" => s.tray_enabled = v.trim() == "1",
+                        "close_to_tray" => s.close_to_tray = v.trim() == "1",
+                        "start_minimized" => s.start_minimized = v.trim() == "1",
+                        "ui_scale_pct" => {
+                            if let Ok(n) = v.trim().parse::<u8>() {
+                                if (75..=125).contains(&n) {
+                                    s.ui_scale_pct = n;
+                                }
                             }
                         }
+                        "theme" => s.theme_mode = ThemeMode::from_str(v),
+                        "show_antigravity" => {
+                            s.show_antigravity = v.trim() == "1";
+                            has_agy_key = true;
+                        }
+                        "sync_agy_ide" => s.sync_agy_ide = v.trim() == "1",
+                        "global_hotkey" => s.global_hotkey = v.trim() == "1",
+                        _ => {}
                     }
-                    "theme" => s.theme_mode = ThemeMode::from_str(v),
-                    _ => {}
                 }
             }
+        }
+        if !has_agy_key && agy::has_existing_install_or_data() {
+            s.show_antigravity = true;
         }
         s
     }
@@ -2350,7 +3482,7 @@ impl AppSettings {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\nclose_to_tray={}\nstart_minimized={}\nui_scale_pct={}\ntheme={}\n",
+            "auto_poll={}\nauto_reset={}\nlow_alert_pct={}\ntray_enabled={}\nclose_to_tray={}\nstart_minimized={}\nui_scale_pct={}\ntheme={}\nshow_antigravity={}\nsync_agy_ide={}\nglobal_hotkey={}\n",
             if self.auto_poll { 1 } else { 0 },
             if self.auto_reset { 1 } else { 0 },
             self.low_alert_pct,
@@ -2359,6 +3491,9 @@ impl AppSettings {
             if self.start_minimized { 1 } else { 0 },
             self.ui_scale_pct,
             self.theme_mode.as_str(),
+            if self.show_antigravity { 1 } else { 0 },
+            if self.sync_agy_ide { 1 } else { 0 },
+            if self.global_hotkey { 1 } else { 0 },
         );
         let _ = fs::write(path, body);
     }
@@ -3505,6 +4640,28 @@ enum PendingAction {
         rect: win32::RECT,
         deadline: Instant,
     },
+    SwitchingAgy {
+        target: String,
+        outgoing_profile: Option<String>,
+        #[cfg(windows)]
+        captured: Vec<win32::CapturedWindow>,
+        window_count: usize,
+        desktop_num: Option<usize>,
+        close_sent_at: Instant,
+        last_force_kill: Option<Instant>,
+    },
+    #[cfg(windows)]
+    RestoringAgyWindow {
+        windows: Vec<win32::CapturedWindow>,
+        applied_hwnds: Vec<isize>,
+        deadline: Instant,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AppTab {
+    Codex,
+    Antigravity,
 }
 
 #[derive(Clone, Debug)]
@@ -3526,16 +4683,31 @@ enum UiMode {
         browser_login_active: bool,
         login_error: Option<String>,
     },
+    ConfirmClearAgy {
+        return_to_add: bool,
+        name_input: String,
+        label_input: String,
+        note_input: String,
+        focus_cancel_once: bool,
+    },
 }
 
 struct CodexSwitchApp {
     paths: AppPaths,
     settings: AppSettings,
+    active_tab: AppTab,
     profiles: Vec<ProfileEntry>,
     active_profile: Option<String>,
     labels: BTreeMap<String, String>,
     notes: BTreeMap<String, String>,
     order: Vec<String>,
+    agy_profiles: Vec<agy::AgyProfile>,
+    agy_active: Option<String>,
+    agy_live_email: Option<String>,
+    agy_running: bool,
+    agy_saw_running: bool,
+    codex_sessions: usize,
+    agy_sessions: usize,
     usage_map: HashMap<String, UsageSnapshot>,
     sub_map: HashMap<String, SubscriptionInfo>,
     refreshing: bool,
@@ -3583,19 +4755,45 @@ impl CodexSwitchApp {
         #[cfg(windows)]
         let (tray, tray_rx) = if settings.tray_enabled {
             let (tx, rx) = mpsc::channel();
-            (win32::TrayController::start(tx), Some(rx))
+            (
+                win32::TrayController::start(tx, settings.global_hotkey),
+                Some(rx),
+            )
         } else {
             (None, None)
         };
 
+        let agy_running = agy::is_running(settings.sync_agy_ide);
+        let codex_sessions = count_codex_sessions(&paths.codex_home);
+        let agy_sessions = agy::count_local_sessions();
+        let mut agy_active = None;
+        let mut agy_saw_running = false;
+        if let Some(name) = agy::peek_active() {
+            if agy_running {
+                agy_active = Some(name);
+                agy_saw_running = true;
+            } else {
+                agy::clear_active();
+                let _ = agy::snapshot_live_credential(&name);
+            }
+        }
+
         let mut app = Self {
             paths,
             settings,
+            active_tab: AppTab::Codex,
             profiles: Vec::new(),
             active_profile,
             labels,
             notes,
             order,
+            agy_profiles: Vec::new(),
+            agy_active,
+            agy_live_email: None,
+            agy_running,
+            agy_saw_running,
+            codex_sessions,
+            agy_sessions,
             usage_map: HashMap::new(),
             sub_map: HashMap::new(),
             refreshing: false,
@@ -3631,11 +4829,379 @@ impl CodexSwitchApp {
         };
         app.snapshot_live_to_active();
         app.reload_profiles();
+        app.reload_agy_profiles();
         app.poll_processes();
+        #[cfg(windows)]
+        app.sync_tray_menu();
         if !app.profiles.is_empty() {
             app.trigger_usage_refresh();
         }
         app
+    }
+
+    #[cfg(windows)]
+    fn sync_tray_menu(&self) {
+        let codex = self
+            .profiles
+            .iter()
+            .map(|p| {
+                let active = self.active_profile.as_deref() == Some(p.name.as_str());
+                let text = if let Some(u) = self.usage_map.get(&p.name) {
+                    match (u.five_hour_remaining_pct, u.weekly_remaining_pct) {
+                        (Some(h5), Some(w7)) => format!("{} \u{00B7} {h5}% / {w7}%", p.label),
+                        (Some(h5), None) => format!("{} \u{00B7} {h5}%", p.label),
+                        (None, Some(w7)) => format!("{} \u{00B7} {w7}%", p.label),
+                        (None, None) => p.label.clone(),
+                    }
+                } else {
+                    p.label.clone()
+                };
+                (p.name.clone(), text, active)
+            })
+            .collect();
+        let agy = self
+            .agy_profiles
+            .iter()
+            .map(|p| {
+                let active = self.agy_active.as_deref() == Some(p.name.as_str());
+                (p.name.clone(), p.label.clone(), active)
+            })
+            .collect();
+        win32::set_tray_menu_state(win32::TrayMenuState {
+            codex,
+            agy,
+            show_agy: self.settings.show_antigravity,
+        });
+    }
+
+    fn export_metadata(&mut self) {
+        #[cfg(windows)]
+        let path_opt = win32::pick_metadata_file(true);
+        #[cfg(not(windows))]
+        let path_opt = env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join("codex-switch-metadata.txt"));
+        let Some(path) = path_opt else {
+            return;
+        };
+        let agy_labels = agy::read_labels();
+        let agy_notes = agy::read_notes();
+        let agy_order = agy::read_order();
+        let body = encode_metadata_bundle(
+            &self.labels,
+            &self.notes,
+            &self.order,
+            &agy_labels,
+            &agy_notes,
+            &agy_order,
+        );
+        match fs::write(&path, body) {
+            Ok(()) => self.set_status(format!("Exported metadata to {}", path.display()), false),
+            Err(e) => self.set_status(format!("Export failed: {e}"), true),
+        }
+    }
+
+    fn import_metadata(&mut self) {
+        #[cfg(windows)]
+        let path_opt = win32::pick_metadata_file(false);
+        #[cfg(not(windows))]
+        let path_opt = env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join("codex-switch-metadata.txt"));
+        let Some(path) = path_opt else {
+            return;
+        };
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_status(format!("Import failed: {e}"), true);
+                return;
+            }
+        };
+        let mut agy_labels = agy::read_labels();
+        let mut agy_notes = agy::read_notes();
+        let mut agy_order = agy::read_order();
+        let count = apply_metadata_bundle(
+            &content,
+            &mut self.labels,
+            &mut self.notes,
+            &mut self.order,
+            &mut agy_labels,
+            &mut agy_notes,
+            &mut agy_order,
+        );
+        if count == 0 {
+            self.set_status("No valid metadata entries found in file", true);
+            return;
+        }
+        let _ = save_kv_map(&self.paths.labels_file, &self.labels);
+        let _ = save_kv_map(&self.paths.notes_file, &self.notes);
+        save_order(&self.paths.order_file, &self.order);
+        if let Some(p) = agy::labels_file() {
+            let _ = save_kv_map(&p, &agy_labels);
+        }
+        if let Some(p) = agy::notes_file() {
+            let _ = save_kv_map(&p, &agy_notes);
+        }
+        if !agy_order.is_empty() {
+            agy::write_order(&agy_order);
+        }
+        self.reload_profiles();
+        self.reload_agy_profiles();
+        self.set_status(format!("Imported {count} metadata entries"), false);
+    }
+
+    fn reload_agy_profiles(&mut self) {
+        self.agy_profiles = agy::discover_profiles();
+        self.agy_live_email = agy::cred_read_live()
+            .map(|s| s.email)
+            .filter(|e| !e.is_empty());
+        if self.agy_active.is_none() {
+            if let Some(live) = &self.agy_live_email {
+                if let Some(found) = self
+                    .agy_profiles
+                    .iter()
+                    .find(|p| p.email_display().eq_ignore_ascii_case(live))
+                {
+                    self.agy_active = Some(found.name.clone());
+                }
+            }
+        }
+        #[cfg(windows)]
+        self.sync_tray_menu();
+    }
+
+    fn agy_display_label(&self, name: &str) -> String {
+        self.agy_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    fn move_agy_profile(&mut self, name: &str, delta: isize) {
+        let mut order: Vec<String> = self.agy_profiles.iter().map(|p| p.name.clone()).collect();
+        let Some(idx) = order.iter().position(|n| n == name) else {
+            return;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || target as usize >= order.len() {
+            return;
+        }
+        let other = order[target as usize].clone();
+        let moved_label = self.agy_display_label(name);
+        let other_label = self.agy_display_label(&other);
+        order.swap(idx, target as usize);
+        if !self.preview_mode {
+            agy::write_order(&order);
+            self.reload_agy_profiles();
+        } else {
+            self.agy_profiles.swap(idx, target as usize);
+        }
+        let dir = if delta < 0 { "above" } else { "below" };
+        self.footer_banner = Some(FooterBanner::Success(format!(
+            "Moved {moved_label} {dir} {other_label}"
+        )));
+    }
+
+    fn save_current_agy_login(
+        &mut self,
+        raw_name: &str,
+        raw_label: &str,
+        raw_note: &str,
+    ) -> Result<(), String> {
+        let live = agy::cred_read_live().ok_or_else(|| "No live Antigravity login found".to_string())?;
+        let name = if raw_name.trim().is_empty() {
+            self.agy_active
+                .clone()
+                .filter(|n| agy::is_launchable(n))
+                .or_else(|| {
+                    self.agy_profiles
+                        .iter()
+                        .find(|p| p.email_display().eq_ignore_ascii_case(&live.email))
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_else(|| agy::next_profile_name(&self.agy_profiles))
+        } else {
+            raw_name.trim().to_string()
+        };
+        if !agy::is_launchable(&name) {
+            return Err("Antigravity profile ID must be 'Antigravity' or 'Antigravity<number>'".to_string());
+        }
+        agy::snapshot_live_credential(&name)?;
+        if !raw_label.trim().is_empty() {
+            let _ = agy::write_label(&name, raw_label);
+        }
+        if !raw_note.trim().is_empty() {
+            let _ = agy::write_note(&name, raw_note);
+        }
+        self.agy_active = Some(name.clone());
+        agy::set_active(&name);
+        self.mode = UiMode::Normal;
+        self.reload_agy_profiles();
+        let saved_label = self.agy_display_label(&name);
+        self.footer_banner = Some(FooterBanner::Success(format!("Saved {saved_label}")));
+        Ok(())
+    }
+
+    fn clear_live_agy_and_add_new(&mut self, raw_name: &str, raw_label: &str, raw_note: &str) {
+        if agy::is_running(self.settings.sync_agy_ide) {
+            self.set_status("Close Antigravity before signing into another account", true);
+            return;
+        }
+        let name = if !raw_name.trim().is_empty() && agy::is_launchable(raw_name.trim()) {
+            raw_name.trim().to_string()
+        } else {
+            agy::next_profile_name(&self.agy_profiles)
+        };
+        let Some(dir) = agy::profile_dir(&name) else {
+            self.set_status("Could not resolve Antigravity profile directory", true);
+            return;
+        };
+        agy::clear_live_credential();
+        if !raw_label.trim().is_empty() {
+            let _ = agy::write_label(&name, raw_label);
+        }
+        if !raw_note.trim().is_empty() {
+            let _ = agy::write_note(&name, raw_note);
+        }
+        match agy::launch_dir(&dir) {
+            Ok(()) => {
+                self.agy_running = true;
+                self.agy_saw_running = false;
+                self.agy_active = Some(name.clone());
+                agy::set_active(&name);
+                self.mode = UiMode::Normal;
+                self.reload_agy_profiles();
+                self.footer_banner = Some(FooterBanner::Info(
+                    "Sign in through Antigravity, then close it to save.".to_string(),
+                ));
+            }
+            Err(e) => {
+                self.set_status(e, true);
+            }
+        }
+    }
+
+    fn begin_agy_switch(&mut self, target: String) {
+        if matches!(
+            self.pending,
+            Some(PendingAction::Switching { .. } | PendingAction::SwitchingAgy { .. })
+        ) {
+            return;
+        }
+        if !agy::is_launchable(&target) {
+            self.set_status("Invalid Antigravity profile name", true);
+            return;
+        }
+        let outgoing_profile = self.agy_active.clone();
+        #[cfg(windows)]
+        let pids = win32::detect_antigravity_pids(self.settings.sync_agy_ide);
+        #[cfg(unix)]
+        let pids = agy::detect_pids(self.settings.sync_agy_ide);
+
+        if !pids.is_empty() {
+            #[cfg(windows)]
+            let (captured, window_count, desktop_num) = {
+                let list = win32::capture_windows_for_pids(&pids);
+                let wins: Vec<win32::CapturedWindow> = list.iter().map(|(_, w)| *w).collect();
+                let wc = wins.len();
+                let dn = wins.first().and_then(|w| w.desktop_num);
+                let _ = win32::close_codex_windows(&pids);
+                (wins, wc, dn)
+            };
+            #[cfg(unix)]
+            let (window_count, desktop_num) = {
+                unix_sys::close_codex_processes(&pids);
+                (0usize, None::<usize>)
+            };
+            self.set_status("Closing Antigravity…", false);
+            self.pending = Some(PendingAction::SwitchingAgy {
+                target,
+                outgoing_profile,
+                #[cfg(windows)]
+                captured,
+                window_count,
+                desktop_num,
+                close_sent_at: Instant::now(),
+                last_force_kill: None,
+            });
+        } else {
+            self.complete_agy_switch(
+                target,
+                outgoing_profile,
+                #[cfg(windows)]
+                Vec::new(),
+            );
+        }
+    }
+
+    fn complete_agy_switch(
+        &mut self,
+        target: String,
+        outgoing_profile: Option<String>,
+        #[cfg(windows)] captured: Vec<win32::CapturedWindow>,
+    ) {
+        if let Some(out_name) = &outgoing_profile {
+            let _ = agy::snapshot_live_credential(out_name);
+        }
+        agy::clear_active();
+        let Some(profile) = self.agy_profiles.iter().find(|p| p.name == target).cloned() else {
+            self.set_status(format!("Antigravity profile '{target}' not found"), true);
+            return;
+        };
+        let restored = agy::restore_snapshot(&target);
+        if !restored && agy::should_clear_live_for_unsaved(&profile.account, agy::cred_read_live().as_ref()) {
+            agy::clear_live_credential();
+        }
+        match agy::launch_dir(&profile.dir) {
+            Ok(()) => {
+                self.agy_running = true;
+                self.agy_saw_running = false;
+                self.agy_active = Some(target.clone());
+                agy::set_active(&target);
+                #[cfg(windows)]
+                if !captured.is_empty() {
+                    self.pending = Some(PendingAction::RestoringAgyWindow {
+                        windows: captured,
+                        applied_hwnds: Vec::new(),
+                        deadline: Instant::now() + Duration::from_secs(15),
+                    });
+                }
+                self.reload_agy_profiles();
+                let display = self.agy_display_label(&target);
+                let msg = if restored {
+                    format!("Switched to {display}")
+                } else {
+                    format!("Opened {display} — sign in, then close Antigravity to save")
+                };
+                self.set_status(msg, false);
+            }
+            Err(_) => {
+                self.footer_banner = Some(FooterBanner::RelaunchFailed {
+                    title: "Antigravity couldn\u{2019}t reopen".to_string(),
+                    detail: "Open Antigravity and check the login before retrying.".to_string(),
+                });
+            }
+        }
+    }
+
+    fn delete_agy_profile(&mut self, name: &str) {
+        if agy::is_running(self.settings.sync_agy_ide) {
+            self.set_status("Close Antigravity before deleting a profile", true);
+            return;
+        }
+        if let Err(e) = agy::remove_profile_data(name) {
+            self.set_status(format!("Failed to delete Antigravity profile: {e}"), true);
+            return;
+        }
+        if self.agy_active.as_deref() == Some(name) {
+            self.agy_active = None;
+            agy::clear_active();
+        }
+        self.confirm_delete = None;
+        self.reload_agy_profiles();
+        self.set_status(format!("Deleted account '{name}'"), false);
     }
 
     fn has_tray(&self) -> bool {
@@ -3791,6 +5357,24 @@ impl CodexSwitchApp {
             self.codex_running = !running.pids.is_empty();
             self.codex_desktop_running = running.has_desktop;
         }
+        if self.settings.show_antigravity {
+            let now_agy = agy::is_running(self.settings.sync_agy_ide);
+            self.agy_running = now_agy;
+            if now_agy && !self.agy_saw_running {
+                self.agy_saw_running = true;
+                if let Some(name) = &self.agy_active {
+                    agy::set_active(name);
+                }
+            }
+            if !now_agy && self.agy_saw_running && !matches!(self.pending, Some(PendingAction::SwitchingAgy { .. })) {
+                self.agy_saw_running = false;
+                if let Some(name) = self.agy_active.clone() {
+                    let _ = agy::snapshot_live_credential(&name);
+                }
+                agy::clear_active();
+                self.reload_agy_profiles();
+            }
+        }
         self.last_poll = Instant::now();
     }
 
@@ -3819,6 +5403,7 @@ impl CodexSwitchApp {
             "Codex Switch".to_string()
         };
         tray.set_tooltip(&tip);
+        self.sync_tray_menu();
     }
 
     fn trigger_usage_refresh(&mut self) {
@@ -4362,6 +5947,80 @@ impl CodexSwitchApp {
                         win32::restore_window_rect(hwnd, rect);
                     } else {
                         self.pending = Some(PendingAction::RestoringWindow { rect, deadline });
+                    }
+                }
+            }
+            PendingAction::SwitchingAgy {
+                target,
+                outgoing_profile,
+                #[cfg(windows)]
+                captured,
+                window_count,
+                desktop_num,
+                close_sent_at,
+                mut last_force_kill,
+            } => {
+                #[cfg(windows)]
+                let pids = win32::detect_antigravity_pids(self.settings.sync_agy_ide);
+                #[cfg(unix)]
+                let pids = agy::detect_pids(self.settings.sync_agy_ide);
+
+                if pids.is_empty() {
+                    self.complete_agy_switch(
+                        target,
+                        outgoing_profile,
+                        #[cfg(windows)]
+                        captured,
+                    );
+                } else if close_sent_at.elapsed() >= Duration::from_secs(12) {
+                    self.set_status(
+                        "Antigravity did not close in time. Close it manually and retry.",
+                        true,
+                    );
+                } else {
+                    if close_sent_at.elapsed() >= Duration::from_secs(4)
+                        && last_force_kill
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        #[cfg(windows)]
+                        win32::force_kill_codex_processes(&pids);
+                        #[cfg(unix)]
+                        unix_sys::force_kill_codex_processes(&pids);
+                        last_force_kill = Some(Instant::now());
+                        self.set_status("Force closing Antigravity…", false);
+                    }
+                    self.pending = Some(PendingAction::SwitchingAgy {
+                        target,
+                        outgoing_profile,
+                        #[cfg(windows)]
+                        captured,
+                        window_count,
+                        desktop_num,
+                        close_sent_at,
+                        last_force_kill,
+                    });
+                }
+            }
+            #[cfg(windows)]
+            PendingAction::RestoringAgyWindow {
+                windows,
+                mut applied_hwnds,
+                deadline,
+            } => {
+                if Instant::now() < deadline {
+                    let pids = win32::detect_antigravity_pids(self.settings.sync_agy_ide);
+                    for (hwnd, _) in win32::find_codex_windows(&pids) {
+                        if !applied_hwnds.contains(&hwnd) && applied_hwnds.len() < windows.len() {
+                            win32::apply_captured_window(hwnd, &windows[applied_hwnds.len()]);
+                            applied_hwnds.push(hwnd);
+                        }
+                    }
+                    if applied_hwnds.len() < windows.len() {
+                        self.pending = Some(PendingAction::RestoringAgyWindow {
+                            windows,
+                            applied_hwnds,
+                            deadline,
+                        });
                     }
                 }
             }
@@ -5932,11 +7591,19 @@ impl CodexSwitchApp {
         Self {
             paths,
             settings,
+            active_tab: AppTab::Codex,
             profiles,
             active_profile,
             labels,
             notes,
             order,
+            agy_profiles: Vec::new(),
+            agy_active: None,
+            agy_live_email: None,
+            agy_running: false,
+            agy_saw_running: false,
+            codex_sessions: 14,
+            agy_sessions: 8,
             usage_map,
             sub_map,
             refreshing,
@@ -6079,6 +7746,14 @@ impl eframe::App for CodexSwitchApp {
                             self.quitting = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
+                        win32::TrayEvent::SwitchCodex(name) => {
+                            self.active_tab = AppTab::Codex;
+                            self.begin_switch(name);
+                        }
+                        win32::TrayEvent::SwitchAgy(name) => {
+                            self.active_tab = AppTab::Antigravity;
+                            self.begin_agy_switch(name);
+                        }
                     }
                 }
             }
@@ -6095,8 +7770,10 @@ impl eframe::App for CodexSwitchApp {
         }
 
         let has_pending = self.pending.is_some();
+        let is_switching_agy = matches!(self.pending, Some(PendingAction::SwitchingAgy { .. }));
         let switching_target: Option<String> = match &self.pending {
-            Some(PendingAction::Switching { target, .. }) => Some(target.clone()),
+            Some(PendingAction::Switching { target, .. })
+            | Some(PendingAction::SwitchingAgy { target, .. }) => Some(target.clone()),
             _ => self.preview_switching_target.clone(),
         };
 
@@ -6131,9 +7808,15 @@ impl eframe::App for CodexSwitchApp {
         let footer_h: f32 = if is_relaunch_err { 72.0 } else { 52.0 };
 
         let in_add = matches!(self.mode, UiMode::AddAccount { .. });
+        let in_confirm_clear = matches!(self.mode, UiMode::ConfirmClearAgy { .. });
         let in_settings = matches!(self.mode, UiMode::Settings);
         let in_manage = matches!(self.mode, UiMode::Manage);
-        let has_profiles = !self.profiles.is_empty();
+        let in_agy = self.settings.show_antigravity && self.active_tab == AppTab::Antigravity;
+        let has_profiles = if in_agy {
+            !self.agy_profiles.is_empty()
+        } else {
+            !self.profiles.is_empty()
+        };
 
         // --- Fixed Toolbar ---
         let mut clicked_manage = false;
@@ -6152,7 +7835,7 @@ impl eframe::App for CodexSwitchApp {
                 let mark_rect = Rect::from_min_size(Pos2::new(rect.min.x + 20.0, cy - 12.0), Vec2::splat(24.0));
                 v2::paint_icon(ui.painter(), mark_rect, v2::Icon::Monogram, v2::pal().accent);
 
-                let heading = if in_add {
+                let heading = if in_add || in_confirm_clear {
                     "Add account"
                 } else if in_settings {
                     "Settings"
@@ -6173,7 +7856,7 @@ impl eframe::App for CodexSwitchApp {
                 // Right-aligned controls (inset 20)
                 let right = rect.max.x - 20.0;
                 let btn_y = cy - 16.0;
-                if in_add || in_settings {
+                if in_add || in_confirm_clear || in_settings {
                     let back_rect = Rect::from_min_size(Pos2::new(right - 64.0, btn_y), Vec2::new(64.0, 32.0));
                     if v2::button_at(
                         ui,
@@ -6252,8 +7935,27 @@ impl eframe::App for CodexSwitchApp {
             if let Some(c) = self.login_cancel.take() {
                 c.store(true, Ordering::Relaxed);
             }
-            self.mode = UiMode::Normal;
-            self.footer_banner = None;
+            if let UiMode::ConfirmClearAgy {
+                return_to_add,
+                name_input,
+                label_input,
+                note_input,
+                ..
+            } = std::mem::replace(&mut self.mode, UiMode::Normal)
+            {
+                if return_to_add {
+                    self.mode = UiMode::AddAccount {
+                        name_input,
+                        label_input,
+                        note_input,
+                        browser_login_active: false,
+                        login_error: None,
+                    };
+                }
+            } else {
+                self.mode = UiMode::Normal;
+                self.footer_banner = None;
+            }
         } else if clicked_settings {
             self.renaming = None;
             self.editing_note = None;
@@ -6275,12 +7977,16 @@ impl eframe::App for CodexSwitchApp {
             self.confirm_delete = None;
             self.footer_banner = None;
             if !self.preview_mode {
-                self.live_info = self
-                    .read_live_auth()
-                    .ok()
-                    .flatten()
-                    .map(|b| parse_auth_snapshot(b.as_slice()))
-                    .unwrap_or_default();
+                if in_agy {
+                    self.reload_agy_profiles();
+                } else {
+                    self.live_info = self
+                        .read_live_auth()
+                        .ok()
+                        .flatten()
+                        .map(|b| parse_auth_snapshot(b.as_slice()))
+                        .unwrap_or_default();
+                }
             }
             self.mode = UiMode::AddAccount {
                 name_input: String::new(),
@@ -6289,6 +7995,92 @@ impl eframe::App for CodexSwitchApp {
                 browser_login_active: false,
                 login_error: None,
             };
+        }
+
+        // --- Board 22: Optional 36pt App Selector Sub-bar (Codex | Antigravity) ---
+        if self.settings.show_antigravity && matches!(self.mode, UiMode::Normal | UiMode::Manage) {
+            egui::TopBottomPanel::top("v2_app_tabs")
+                .exact_height(48.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(v2::pal().shell))
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    let seg_outer = Rect::from_min_size(
+                        Pos2::new(rect.min.x + 16.0, rect.min.y),
+                        Vec2::new((rect.width() - 32.0).max(160.0), 36.0),
+                    );
+                    ui.painter()
+                        .rect_filled(seg_outer, CornerRadius::same(10), v2::pal().field);
+                    let seg_w = (seg_outer.width() - 10.0) / 2.0;
+                    let sel_idx = if self.active_tab == AppTab::Antigravity { 1.0 } else { 0.0 };
+                    let anim_idx = ctx.animate_value_with_time(
+                        egui::Id::new("seg_app_tab_pill"),
+                        sel_idx,
+                        if self.preview_mode { 0.0 } else { v2::anim_duration(0.14) },
+                    );
+                    let pill = Rect::from_min_size(
+                        Pos2::new(
+                            seg_outer.min.x + 3.0 + anim_idx * (seg_w + 4.0),
+                            seg_outer.min.y + 3.0,
+                        ),
+                        Vec2::new(seg_w, 30.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill, CornerRadius::same(8), v2::pal().hover);
+
+                    for (i, (tab, lbl)) in [
+                        (AppTab::Codex, "Codex"),
+                        (AppTab::Antigravity, "Antigravity"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let sr = Rect::from_min_size(
+                            Pos2::new(
+                                seg_outer.min.x + 3.0 + i as f32 * (seg_w + 4.0),
+                                seg_outer.min.y + 3.0,
+                            ),
+                            Vec2::new(seg_w, 30.0),
+                        );
+                        let sel = self.active_tab == *tab;
+                        let resp = ui.interact(
+                            sr,
+                            ui.make_persistent_id(("app_tab", i)),
+                            egui::Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() && !sel {
+                            self.active_tab = *tab;
+                            self.renaming = None;
+                            self.editing_note = None;
+                            self.confirm_delete = None;
+                            self.footer_banner = None;
+                            if *tab == AppTab::Antigravity && !self.preview_mode {
+                                self.reload_agy_profiles();
+                            }
+                        }
+                        if resp.has_focus() {
+                            v2::paint_focus_ring(ui.painter(), sr, 8);
+                        }
+                        let tc = if sel { v2::pal().ink } else { v2::pal().body };
+                        let f = if sel {
+                            v2::font_semibold(14.0)
+                        } else {
+                            v2::font_regular(14.0)
+                        };
+                        let g = ui.painter().layout_no_wrap((*lbl).to_string(), f, tc);
+                        ui.painter().galley(
+                            Pos2::new(
+                                sr.center().x - g.size().x / 2.0,
+                                sr.center().y - g.size().y / 2.0 - 0.5,
+                            ),
+                            g,
+                            tc,
+                        );
+                    }
+                });
         }
 
         let spin_angle = if !self.preview_mode && v2::anim_duration(1.0) > 0.0 {
@@ -6343,9 +8135,32 @@ impl eframe::App for CodexSwitchApp {
                     return;
                 }
 
-                // 2. Active switching busy state (01-switch-2)
+                // 2. Active switching busy state (01-switch-2 / Board 22 / Board 23b)
                 if let Some(target_id) = &switching_target {
-                    let target_lbl = self.display_label(target_id);
+                    let msg = if let Some(PendingAction::SwitchingAgy {
+                        window_count,
+                        desktop_num,
+                        ..
+                    }) = &self.pending
+                    {
+                        match (*window_count > 1, desktop_num) {
+                            (true, Some(d)) => {
+                                format!("Closing Antigravity ({window_count} windows \u{00B7} Desktop {d})\u{2026}")
+                            }
+                            (false, Some(d)) => {
+                                format!("Closing Antigravity (Desktop {d})\u{2026}")
+                            }
+                            (true, None) => {
+                                format!("Closing Antigravity ({window_count} windows)\u{2026}")
+                            }
+                            (false, None) => "Closing Antigravity\u{2026}".to_string(),
+                        }
+                    } else if is_switching_agy {
+                        "Closing Antigravity\u{2026}".to_string()
+                    } else {
+                        let target_lbl = self.display_label(target_id);
+                        format!("Closing Codex for {target_lbl}\u{2026}")
+                    };
                     v2::paint_icon_rotated(
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
@@ -6356,7 +8171,7 @@ impl eframe::App for CodexSwitchApp {
                     p.text(
                         Pos2::new(left + 23.0, cy - 9.0),
                         egui::Align2::LEFT_TOP,
-                        format!("Closing Codex for {target_lbl}\u{2026}"),
+                        msg,
                         v2::font_regular(13.0),
                         v2::pal().ink,
                     );
@@ -6397,12 +8212,51 @@ impl eframe::App for CodexSwitchApp {
                     return;
                 }
 
+                // 3b. Confirm clear Antigravity login footer (Board 22b)
+                if in_confirm_clear {
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                        v2::Icon::Desktop,
+                        v2::pal().meta,
+                    );
+                    p.text(
+                        Pos2::new(left + 23.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        "Next, sign in through Antigravity.",
+                        v2::font_regular(13.0),
+                        v2::pal().meta,
+                    );
+                    return;
+                }
+
                 // 4. Add account footer
                 if let UiMode::AddAccount {
                     browser_login_active,
                     ..
                 } = &self.mode
                 {
+                    if in_agy {
+                        let (ic, text) = if let Some(email) = &self.agy_live_email {
+                            (v2::Icon::Desktop, format!("Antigravity \u{00B7} {email}"))
+                        } else {
+                            (v2::Icon::Lock, "No Antigravity login detected".to_string())
+                        };
+                        v2::paint_icon(
+                            p,
+                            Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                            ic,
+                            v2::pal().meta,
+                        );
+                        p.text(
+                            Pos2::new(left + 23.0, cy - 9.0),
+                            egui::Align2::LEFT_TOP,
+                            text,
+                            v2::font_regular(13.0),
+                            v2::pal().meta,
+                        );
+                        return;
+                    }
                     if *browser_login_active {
                         v2::paint_icon(
                             p,
@@ -6451,16 +8305,21 @@ impl eframe::App for CodexSwitchApp {
 
                 // 5. Empty state footer
                 if !has_profiles {
+                    let (ic, text) = if in_agy && self.agy_live_email.is_some() {
+                        (v2::Icon::Desktop, "Antigravity login detected")
+                    } else {
+                        (v2::Icon::Lock, "Logins are saved in Windows Credential Manager")
+                    };
                     v2::paint_icon(
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
-                        v2::Icon::Lock,
+                        ic,
                         v2::pal().meta,
                     );
                     p.text(
                         Pos2::new(left + 23.0, cy - 9.0),
                         egui::Align2::LEFT_TOP,
-                        "Logins are saved in Windows Credential Manager",
+                        text,
                         v2::font_regular(13.0),
                         v2::pal().meta,
                     );
@@ -6474,7 +8333,12 @@ impl eframe::App for CodexSwitchApp {
                     } else if self.editing_note.is_some() {
                         (v2::Icon::Pencil, "Enter saves the note. Esc cancels.".to_string(), v2::pal().body)
                     } else if self.confirm_delete.is_some() {
-                        (v2::Icon::Trash, "Your OpenAI account stays open".to_string(), v2::pal().body)
+                        let del_msg = if in_agy {
+                            "Deletes this profile folder and saved login"
+                        } else {
+                            "Your OpenAI account stays open"
+                        };
+                        (v2::Icon::Trash, del_msg.to_string(), v2::pal().body)
                     } else if let Some(FooterBanner::Success(msg)) = &self.footer_banner {
                         (v2::Icon::Tick, msg.clone(), v2::pal().accent)
                     } else {
@@ -6493,22 +8357,80 @@ impl eframe::App for CodexSwitchApp {
                         v2::font_regular(13.0),
                         col,
                     );
-                    let ref_rect = Rect::from_min_size(Pos2::new(right - 32.0, cy - 16.0), Vec2::splat(32.0));
-                    if v2::icon_button_at(
-                        ui,
-                        ref_rect,
-                        "ft_refresh_icon",
-                        v2::Icon::Refresh,
-                        18.0,
-                        !self.refreshing,
-                        false,
-                        8,
-                        "Refresh usage",
-                    )
-                    .clicked()
-                    {
-                        clicked_refresh = true;
+                    if !in_agy {
+                        let ref_rect = Rect::from_min_size(Pos2::new(right - 32.0, cy - 16.0), Vec2::splat(32.0));
+                        if v2::icon_button_at(
+                            ui,
+                            ref_rect,
+                            "ft_refresh_icon",
+                            v2::Icon::Refresh,
+                            18.0,
+                            !self.refreshing,
+                            false,
+                            8,
+                            "Refresh usage",
+                        )
+                        .clicked()
+                        {
+                            clicked_refresh = true;
+                        }
                     }
+                    return;
+                }
+
+                // 6b. Antigravity Accounts footer (Board 22: no Refresh button)
+                if in_agy {
+                    if let Some(banner) = &self.footer_banner {
+                        let (ic, msg, col) = match banner {
+                            FooterBanner::Success(m) => (v2::Icon::Tick, m.as_str(), v2::pal().accent),
+                            FooterBanner::Info(m) => (v2::Icon::Desktop, m.as_str(), v2::pal().body),
+                            FooterBanner::Error(m) => (v2::Icon::Alert, m.as_str(), v2::pal().low),
+                            FooterBanner::RelaunchFailed { .. } => unreachable!(),
+                        };
+                        v2::paint_icon(
+                            p,
+                            Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
+                            ic,
+                            col,
+                        );
+                        p.text(
+                            Pos2::new(left + 23.0, cy - 9.0),
+                            egui::Align2::LEFT_TOP,
+                            msg,
+                            v2::font_regular(13.0),
+                            col,
+                        );
+                        return;
+                    }
+                    let x0 = rect.min.x + 20.0;
+                    v2::paint_icon(
+                        p,
+                        Rect::from_min_size(Pos2::new(x0, cy - 8.0), Vec2::splat(16.0)),
+                        v2::Icon::Desktop,
+                        v2::pal().meta,
+                    );
+                    let g_proc = p.layout_no_wrap(
+                        "Antigravity".to_string(),
+                        v2::font_semibold(13.0),
+                        v2::pal().body,
+                    );
+                    let pw = g_proc.size().x;
+                    p.galley(Pos2::new(x0 + 24.0, cy - 9.0), g_proc, v2::pal().body);
+                    let dot_x = x0 + 24.0 + pw + 8.0;
+                    p.text(
+                        Pos2::new(dot_x, cy - 8.0),
+                        egui::Align2::LEFT_TOP,
+                        "\u{00B7}",
+                        v2::font_regular(12.0),
+                        v2::pal().meta,
+                    );
+                    p.text(
+                        Pos2::new(dot_x + 11.0, cy - 9.0),
+                        egui::Align2::LEFT_TOP,
+                        "Switching restarts Antigravity",
+                        v2::font_regular(13.0),
+                        v2::pal().body,
+                    );
                     return;
                 }
 
@@ -6775,7 +8697,9 @@ impl eframe::App for CodexSwitchApp {
 
                             ui.add_space(16.0);
 
-                            // Card 2: Tray and notifications (height 435 with wrapped 2-line descriptions)
+                            // Card 2: Tray and notifications (Windows) OR Notifications-only (Linux, Board 24)
+                            #[cfg(windows)]
+                            {
                             let tray_on = self.settings.tray_enabled;
                             let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 435.0), egui::Sense::hover());
                             let p = ui.painter();
@@ -6798,11 +8722,10 @@ impl eframe::App for CodexSwitchApp {
                             let t3 = Rect::from_min_size(Pos2::new(c2.max.x - 60.0, c2.min.y + 36.0), Vec2::new(44.0, 26.0));
                             if v2::toggle_switch(ui, t3, "set_tray", &mut self.settings.tray_enabled) {
                                 changed = true;
-                                #[cfg(windows)]
                                 if !self.preview_mode {
                                     if self.settings.tray_enabled && self.tray.is_none() {
                                         let (tx, rx) = mpsc::channel();
-                                        self.tray = win32::TrayController::start(tx);
+                                        self.tray = win32::TrayController::start(tx, self.settings.global_hotkey);
                                         self.tray_rx = Some(rx);
                                         self.update_tray_tooltip();
                                     } else if !self.settings.tray_enabled {
@@ -6963,6 +8886,85 @@ impl eframe::App for CodexSwitchApp {
                                 w - 32.0,
                             );
                             ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 381.0), desc4, sub_body_col);
+                            }
+
+                            #[cfg(not(windows))]
+                            {
+                                let (c2, _) = ui.allocate_exact_size(Vec2::new(w, 152.0), egui::Sense::hover());
+                                let p = ui.painter();
+                                p.rect_filled(c2, CornerRadius::same(15), v2::pal().sheet);
+                                p.text(
+                                    Pos2::new(c2.min.x + 16.0, c2.min.y + 16.0),
+                                    egui::Align2::LEFT_TOP,
+                                    "Notifications",
+                                    v2::font_semibold(15.0),
+                                    v2::pal().ink,
+                                );
+                                p.text(
+                                    Pos2::new(c2.min.x + 16.0, c2.min.y + 40.0),
+                                    egui::Align2::LEFT_TOP,
+                                    "Low-quota alert",
+                                    v2::font_regular(13.0),
+                                    v2::pal().body,
+                                );
+                                let seg_outer = Rect::from_min_size(
+                                    Pos2::new(c2.min.x + 16.0, c2.min.y + 62.0),
+                                    Vec2::new(w - 32.0, 36.0),
+                                );
+                                p.rect_filled(seg_outer, CornerRadius::same(10), v2::pal().field);
+                                let seg_w = (seg_outer.width() - 18.0) / 4.0;
+                                let alert_vals = [(0u8, "Off"), (10, "10%"), (20, "20%"), (30, "30%")];
+                                let alert_sel_idx = alert_vals
+                                    .iter()
+                                    .position(|(v, _)| *v == self.settings.low_alert_pct)
+                                    .unwrap_or(2) as f32;
+                                let anim_alert_idx = ctx.animate_value_with_time(
+                                    egui::Id::new("seg_alert_pill_linux"),
+                                    alert_sel_idx,
+                                    if self.preview_mode { 0.0 } else { v2::anim_duration(0.14) },
+                                );
+                                let pill_r = Rect::from_min_size(
+                                    Pos2::new(
+                                        seg_outer.min.x + 3.0 + anim_alert_idx * (seg_w + 4.0),
+                                        seg_outer.min.y + 3.0,
+                                    ),
+                                    Vec2::new(seg_w, 30.0),
+                                );
+                                ui.painter().rect_filled(pill_r, CornerRadius::same(8), v2::pal().hover);
+                                for (i, (val, lbl)) in alert_vals.iter().enumerate() {
+                                    let sr = Rect::from_min_size(
+                                        Pos2::new(seg_outer.min.x + 3.0 + i as f32 * (seg_w + 4.0), seg_outer.min.y + 3.0),
+                                        Vec2::new(seg_w, 30.0),
+                                    );
+                                    let sel = self.settings.low_alert_pct == *val;
+                                    let resp = ui.interact(sr, ui.make_persistent_id(("seg_alert_l", val)), egui::Sense::click());
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        self.settings.low_alert_pct = *val;
+                                        changed = true;
+                                    }
+                                    if resp.has_focus() {
+                                        v2::paint_focus_ring(ui.painter(), sr, 8);
+                                    }
+                                    let tc = if sel { v2::pal().ink } else { v2::pal().body };
+                                    let f = if sel { v2::font_semibold(14.0) } else { v2::font_regular(14.0) };
+                                    let g = ui.painter().layout_no_wrap(lbl.to_string(), f, tc);
+                                    ui.painter().galley(
+                                        Pos2::new(sr.center().x - g.size().x / 2.0, sr.center().y - g.size().y / 2.0 - 0.5),
+                                        g,
+                                        tc,
+                                    );
+                                }
+                                let desc_l = ui.painter().layout(
+                                    "Send a desktop notification when either Codex limit reaches this threshold.".to_string(),
+                                    v2::font_regular(13.0),
+                                    v2::pal().body,
+                                    w - 32.0,
+                                );
+                                ui.painter().galley(Pos2::new(c2.min.x + 16.0, c2.min.y + 108.0), desc_l, v2::pal().body);
+                            }
 
                             ui.add_space(16.0);
 
@@ -7037,8 +9039,13 @@ impl eframe::App for CodexSwitchApp {
                                     tc,
                                 );
                             }
+                            let theme_help = if cfg!(windows) {
+                                "Follow Windows appearance or lock Dark or Light mode."
+                            } else {
+                                "Follow system appearance or lock Dark or Light mode."
+                            };
                             let desc_th = ui.painter().layout(
-                                "Follow Windows appearance or lock Dark or Light mode.".to_string(),
+                                theme_help.to_string(),
                                 v2::font_regular(13.0),
                                 v2::pal().body,
                                 w - 32.0,
@@ -7121,9 +9128,1031 @@ impl eframe::App for CodexSwitchApp {
                                 w - 32.0,
                             );
                             ui.painter().galley(Pos2::new(c3.min.x + 16.0, c3.min.y + 232.0), desc5, v2::pal().body);
+
+                            ui.add_space(16.0);
+
+                            // Card 4: Antigravity integration + IDE sync (Board 24)
+                            let agy_on = self.settings.show_antigravity;
+                            let (c4, _) = ui.allocate_exact_size(Vec2::new(w, 190.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.rect_filled(c4, CornerRadius::same(15), v2::pal().sheet);
+                            p.text(
+                                Pos2::new(c4.min.x + 16.0, c4.min.y + 16.0),
+                                egui::Align2::LEFT_TOP,
+                                "Show Antigravity tab",
+                                v2::font_semibold(15.0),
+                                v2::pal().ink,
+                            );
+                            let desc_agy = p.layout(
+                                "Show both apps in Accounts and Manage. Turning this off keeps your saved profiles.".to_string(),
+                                v2::font_regular(13.0),
+                                v2::pal().body,
+                                (w - 92.0).max(160.0),
+                            );
+                            p.galley(Pos2::new(c4.min.x + 16.0, c4.min.y + 40.0), desc_agy, v2::pal().body);
+                            let t_agy = Rect::from_min_size(Pos2::new(c4.max.x - 60.0, c4.min.y + 34.0), Vec2::new(44.0, 26.0));
+                            if v2::toggle_switch(ui, t_agy, "set_show_agy", &mut self.settings.show_antigravity) {
+                                changed = true;
+                                if !self.settings.show_antigravity {
+                                    self.active_tab = AppTab::Codex;
+                                } else if !self.preview_mode {
+                                    self.reload_agy_profiles();
+                                }
+                                #[cfg(windows)]
+                                self.sync_tray_menu();
+                            }
+
+                            // Divider
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(Pos2::new(c4.min.x + 16.0, c4.min.y + 92.0), Vec2::new(w - 32.0, 1.0)),
+                                CornerRadius::ZERO,
+                                v2::pal().line,
+                            );
+
+                            let ide_title_col = if agy_on { v2::pal().ink } else { v2::pal().meta };
+                            let ide_body_col = if agy_on { v2::pal().body } else { v2::pal().meta };
+                            ui.painter().text(
+                                Pos2::new(c4.min.x + 28.0, c4.min.y + 108.0),
+                                egui::Align2::LEFT_TOP,
+                                "Sync Antigravity IDE windows",
+                                v2::font_semibold(14.5),
+                                ide_title_col,
+                            );
+                            let desc_ide = ui.painter().layout(
+                                "Close and reopen Antigravity IDE 2.6+ when switching.".to_string(),
+                                v2::font_regular(13.0),
+                                ide_body_col,
+                                (w - 104.0).max(150.0),
+                            );
+                            ui.painter().galley(Pos2::new(c4.min.x + 28.0, c4.min.y + 132.0), desc_ide, ide_body_col);
+                            let t_ide = Rect::from_min_size(Pos2::new(c4.max.x - 60.0, c4.min.y + 124.0), Vec2::new(44.0, 26.0));
+                            if v2::toggle_switch_enabled(ui, t_ide, "set_sync_ide", &mut self.settings.sync_agy_ide, agy_on) {
+                                changed = true;
+                            }
+
+                            ui.add_space(16.0);
+
+                            // Card 5: Shortcuts & Backup (Board 24)
+                            let mut do_export = false;
+                            let mut do_import = false;
+                            let c5_h = if cfg!(windows) { 212.0 } else { 128.0 };
+                            let (c5, _) = ui.allocate_exact_size(Vec2::new(w, c5_h), egui::Sense::hover());
+                            ui.painter().rect_filled(c5, CornerRadius::same(15), v2::pal().sheet);
+
+                            let meta_y0 = if cfg!(windows) {
+                                ui.painter().text(
+                                    Pos2::new(c5.min.x + 16.0, c5.min.y + 18.0),
+                                    egui::Align2::LEFT_TOP,
+                                    "Global shortcut",
+                                    v2::font_semibold(15.0),
+                                    v2::pal().ink,
+                                );
+                                // Keycap badge: Ctrl + Alt + S
+                                let cap_r = Rect::from_min_size(
+                                    Pos2::new(c5.min.x + 132.0, c5.min.y + 15.0),
+                                    Vec2::new(98.0, 24.0),
+                                );
+                                ui.painter().rect_filled(cap_r, CornerRadius::same(6), v2::pal().field);
+                                ui.painter().rect_stroke(
+                                    cap_r,
+                                    CornerRadius::same(6),
+                                    egui::Stroke::new(1.0_f32, v2::pal().edge),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let cap_g = ui.painter().layout_no_wrap(
+                                    "Ctrl + Alt + S".to_string(),
+                                    v2::font_regular(12.0),
+                                    v2::pal().body,
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(
+                                        cap_r.center().x - cap_g.size().x / 2.0,
+                                        cap_r.center().y - cap_g.size().y / 2.0,
+                                    ),
+                                    cap_g,
+                                    v2::pal().body,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(c5.min.x + 16.0, c5.min.y + 44.0),
+                                    egui::Align2::LEFT_TOP,
+                                    "Open Codex Switch from any window.",
+                                    v2::font_regular(13.0),
+                                    v2::pal().body,
+                                );
+                                let t_hk = Rect::from_min_size(Pos2::new(c5.max.x - 60.0, c5.min.y + 26.0), Vec2::new(44.0, 26.0));
+                                if v2::toggle_switch(ui, t_hk, "set_hotkey", &mut self.settings.global_hotkey) {
+                                    changed = true;
+                                    #[cfg(windows)]
+                                    if let Some(tray) = &self.tray {
+                                        tray.set_hotkey(self.settings.global_hotkey);
+                                    }
+                                }
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(Pos2::new(c5.min.x + 16.0, c5.min.y + 80.0), Vec2::new(w - 32.0, 1.0)),
+                                    CornerRadius::ZERO,
+                                    v2::pal().line,
+                                );
+                                c5.min.y + 96.0
+                            } else {
+                                c5.min.y + 16.0
+                            };
+
+                            ui.painter().text(
+                                Pos2::new(c5.min.x + 16.0, meta_y0),
+                                egui::Align2::LEFT_TOP,
+                                "Profile metadata",
+                                v2::font_semibold(15.0),
+                                v2::pal().ink,
+                            );
+                            let desc_meta = ui.painter().layout(
+                                "Export or import display names, notes and order. Tokens are never exported.".to_string(),
+                                v2::font_regular(13.0),
+                                v2::pal().body,
+                                w - 32.0,
+                            );
+                            ui.painter().galley(Pos2::new(c5.min.x + 16.0, meta_y0 + 24.0), desc_meta, v2::pal().body);
+                            let exp_r = Rect::from_min_size(Pos2::new(c5.min.x + 16.0, meta_y0 + 68.0), Vec2::new(86.0, 32.0));
+                            if v2::button_at(ui, exp_r, "set_export_meta", "Export\u{2026}", None, v2::BtnStyle::Secondary, true, 8, false).clicked() {
+                                do_export = true;
+                            }
+                            let imp_r = Rect::from_min_size(Pos2::new(exp_r.max.x + 8.0, meta_y0 + 68.0), Vec2::new(86.0, 32.0));
+                            if v2::button_at(ui, imp_r, "set_import_meta", "Import\u{2026}", None, v2::BtnStyle::Secondary, true, 8, false).clicked() {
+                                do_import = true;
+                            }
+                            if do_export && !self.preview_mode {
+                                self.export_metadata();
+                            }
+                            if do_import && !self.preview_mode {
+                                self.import_metadata();
+                            }
                         });
                     if changed && !self.preview_mode {
                         self.settings.save(&self.paths.settings_file);
+                    }
+                    return;
+                }
+
+                // 1b. Board 22b: Confirm before clearing live Antigravity login
+                if matches!(self.mode, UiMode::ConfirmClearAgy { .. }) {
+                    if let UiMode::ConfirmClearAgy {
+                        return_to_add,
+                        name_input,
+                        label_input,
+                        note_input,
+                        mut focus_cancel_once,
+                    } = std::mem::replace(&mut self.mode, UiMode::Normal)
+                    {
+                        let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                        let mut confirmed = false;
+
+                        egui::Frame::new()
+                            .fill(v2::pal().sheet)
+                            .corner_radius(CornerRadius::same(15))
+                            .inner_margin(egui::Margin::symmetric(20, if compact { 14 } else { 20 }))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let w = ui.available_width();
+                                let live_email = self
+                                    .agy_live_email
+                                    .clone()
+                                    .unwrap_or_else(|| "Current Antigravity login".to_string());
+                                let live_name = self
+                                    .agy_active
+                                    .as_deref()
+                                    .map(|n| self.agy_display_label(n))
+                                    .unwrap_or_else(|| "Antigravity".to_string());
+                                let avatar_seed = live_email
+                                    .split('@')
+                                    .next()
+                                    .unwrap_or("studio");
+
+                                let (hdr, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), egui::Sense::hover());
+                                ui.painter().text(
+                                    hdr.min,
+                                    egui::Align2::LEFT_TOP,
+                                    "Clear live login?",
+                                    v2::font_semibold(18.0),
+                                    v2::pal().ink,
+                                );
+                                ui.add_space(12.0);
+
+                                let (id_row, _) = ui.allocate_exact_size(Vec2::new(w, 42.0), egui::Sense::hover());
+                                v2::paint_avatar(
+                                    ui.painter(),
+                                    Rect::from_min_size(Pos2::new(id_row.min.x, id_row.min.y + 4.0), Vec2::splat(32.0)),
+                                    avatar_seed,
+                                    v2::pal().ink,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(id_row.min.x + 44.0, id_row.min.y + 2.0),
+                                    egui::Align2::LEFT_TOP,
+                                    &live_name,
+                                    v2::font_semibold(15.0),
+                                    v2::pal().ink,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(id_row.min.x + 44.0, id_row.min.y + 22.0),
+                                    egui::Align2::LEFT_TOP,
+                                    &live_email,
+                                    v2::font_regular(13.0),
+                                    v2::pal().body,
+                                );
+                                ui.add_space(14.0);
+
+                                let body = ui.painter().layout(
+                                    "This signs you out of Antigravity on this PC. Your saved profiles will stay available.".to_string(),
+                                    v2::font_regular(13.5),
+                                    v2::pal().body,
+                                    w,
+                                );
+                                let bh = body.size().y;
+                                let (br, _) = ui.allocate_exact_size(Vec2::new(w, bh), egui::Sense::hover());
+                                ui.painter().galley(br.min, body, v2::pal().body);
+
+                                let rem = (ui.available_height() - 44.0).max(16.0);
+                                ui.add_space(rem);
+
+                                let (act_row, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), egui::Sense::hover());
+                                let bw = ((w - 8.0) / 2.0).max(110.0);
+                                let c_rect = Rect::from_min_size(act_row.min, Vec2::new(bw, 38.0));
+                                let c_resp = v2::button_at(
+                                    ui,
+                                    c_rect,
+                                    "agy_clear_cancel",
+                                    "Cancel",
+                                    None,
+                                    v2::BtnStyle::Secondary,
+                                    true,
+                                    10,
+                                    false,
+                                );
+                                if focus_cancel_once {
+                                    c_resp.request_focus();
+                                    focus_cancel_once = false;
+                                }
+                                if c_resp.clicked() {
+                                    cancelled = true;
+                                }
+                                let ok_rect = Rect::from_min_size(
+                                    Pos2::new(c_rect.max.x + 8.0, act_row.min.y),
+                                    Vec2::new(bw, 38.0),
+                                );
+                                if v2::button_at(
+                                    ui,
+                                    ok_rect,
+                                    "agy_clear_confirm",
+                                    "Clear login",
+                                    None,
+                                    v2::BtnStyle::Critical,
+                                    true,
+                                    10,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    confirmed = true;
+                                }
+                            });
+
+                        if confirmed && !self.preview_mode {
+                            self.clear_live_agy_and_add_new(&name_input, &label_input, &note_input);
+                        } else if cancelled {
+                            if return_to_add {
+                                self.mode = UiMode::AddAccount {
+                                    name_input,
+                                    label_input,
+                                    note_input,
+                                    browser_login_active: false,
+                                    login_error: None,
+                                };
+                            } else {
+                                self.mode = UiMode::Normal;
+                            }
+                        } else {
+                            self.mode = UiMode::ConfirmClearAgy {
+                                return_to_add,
+                                name_input,
+                                label_input,
+                                note_input,
+                                focus_cancel_once,
+                            };
+                        }
+                    }
+                    return;
+                }
+
+                // 2. Add Account Form (Codex: 02-add-2/3, 03-sign-in-2; Antigravity: Board 22 & 22b)
+                if matches!(self.mode, UiMode::AddAccount { .. }) && in_agy {
+                    if let UiMode::AddAccount {
+                        mut name_input,
+                        mut label_input,
+                        mut note_input,
+                        mut login_error,
+                        ..
+                    } = std::mem::replace(&mut self.mode, UiMode::Normal)
+                    {
+                        let mut stay_in_add = true;
+                        let mut save_live = false;
+                        let mut ask_clear = false;
+
+                        egui::Frame::new()
+                            .fill(v2::pal().sheet)
+                            .corner_radius(CornerRadius::same(15))
+                            .inner_margin(egui::Margin::symmetric(20, if compact { 12 } else { 18 }))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let field_w = ui.available_width();
+                                let actions_h = if compact { 44.0 } else { 88.0 };
+                                let scroll_h = (ui.available_height() - actions_h - 10.0).max(60.0);
+
+                                egui::ScrollArea::vertical()
+                                    .max_height(scroll_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        let inner_w = ui.available_width();
+                                        let draw_field = |ui: &mut egui::Ui,
+                                                          lbl: &str,
+                                                          val: &mut String,
+                                                          hint: &str| {
+                                            ui.label(v2::rt_semi(lbl, 14.0, v2::pal().body));
+                                            ui.add_space(if compact { 4.0 } else { 6.0 });
+                                            ui.add(
+                                                egui::TextEdit::singleline(val)
+                                                    .hint_text(hint)
+                                                    .font(v2::font_regular(14.0))
+                                                    .margin(egui::Margin::symmetric(
+                                                        12,
+                                                        if compact { 6 } else { 9 },
+                                                    ))
+                                                    .desired_width(inner_w),
+                                            );
+                                            ui.add_space(if compact { 8.0 } else { 12.0 });
+                                        };
+                                        let next_hint = agy::next_profile_name(&self.agy_profiles);
+                                        let id_invalid = !name_input.trim().is_empty()
+                                            && !agy::is_launchable(name_input.trim());
+                                        ui.label(v2::rt_semi("Profile ID", 14.0, v2::pal().body));
+                                        ui.add_space(if compact { 4.0 } else { 6.0 });
+                                        ui.scope(|ui| {
+                                            if id_invalid {
+                                                let col = v2::pal().low;
+                                                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, col);
+                                                ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, col);
+                                                ui.visuals_mut().widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, col);
+                                            }
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut name_input)
+                                                    .hint_text(&format!("Optional (e.g. {next_hint})"))
+                                                    .font(v2::font_regular(14.0))
+                                                    .margin(egui::Margin::symmetric(12, if compact { 6 } else { 9 }))
+                                                    .desired_width(inner_w),
+                                            );
+                                        });
+                                        if id_invalid {
+                                            ui.add_space(4.0);
+                                            let g = ui.painter().layout(
+                                                "Antigravity profile ID must be 'Antigravity' or 'Antigravity<number>'".to_string(),
+                                                v2::font_regular(12.5),
+                                                v2::pal().low,
+                                                inner_w,
+                                            );
+                                            let h = g.size().y;
+                                            let (r, _) = ui.allocate_exact_size(Vec2::new(inner_w, h), egui::Sense::hover());
+                                            ui.painter().galley(r.min, g, v2::pal().low);
+                                        }
+                                        ui.add_space(if compact { 8.0 } else { 12.0 });
+                                        draw_field(ui, "Display name", &mut label_input, "Sandbox");
+                                        draw_field(ui, "Note", &mut note_input, "Optional");
+                                        if let Some(err) = &login_error {
+                                            ui.add_space(6.0);
+                                            let g = ui.painter().layout(
+                                                err.clone(),
+                                                v2::font_regular(13.0),
+                                                v2::pal().low,
+                                                field_w,
+                                            );
+                                            let h = g.size().y;
+                                            let (r, _) = ui.allocate_exact_size(Vec2::new(field_w, h), egui::Sense::hover());
+                                            ui.painter().galley(r.min, g, v2::pal().low);
+                                        } else if !compact {
+                                            ui.add_space(8.0);
+                                            let hint_copy = if self.agy_live_email.is_none() {
+                                                "Sign in through Antigravity first. Return here to save your login."
+                                            } else {
+                                                "To add another account, confirm sign-out first. Then sign in through Antigravity."
+                                            };
+                                            let g = ui.painter().layout(
+                                                hint_copy.to_string(),
+                                                v2::font_regular(13.0),
+                                                v2::pal().body,
+                                                field_w,
+                                            );
+                                            let h = g.size().y;
+                                            let (r, _) = ui.allocate_exact_size(Vec2::new(field_w, h), egui::Sense::hover());
+                                            ui.painter().galley(r.min, g, v2::pal().body);
+                                        }
+                                    });
+
+                                ui.add_space(10.0);
+                                let has_live = self.agy_live_email.is_some();
+                                let id_ok = name_input.trim().is_empty()
+                                    || agy::is_launchable(name_input.trim());
+                                if compact {
+                                    let (row, _) = ui.allocate_exact_size(Vec2::new(field_w, 38.0), egui::Sense::hover());
+                                    let bw = ((field_w - 8.0) / 2.0).max(110.0);
+                                    let b1 = Rect::from_min_size(row.min, Vec2::new(bw, 38.0));
+                                    if v2::button_at(
+                                        ui,
+                                        b1,
+                                        "agy_add_save_compact",
+                                        "Save login",
+                                        None,
+                                        if has_live { v2::BtnStyle::Primary } else { v2::BtnStyle::Secondary },
+                                        has_live && id_ok,
+                                        10,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        save_live = true;
+                                    }
+                                    let b2 = Rect::from_min_size(Pos2::new(b1.max.x + 8.0, row.min.y), Vec2::new(bw, 38.0));
+                                    if v2::button_at(
+                                        ui,
+                                        b2,
+                                        "agy_add_clear_compact",
+                                        "Add another\u{2026}",
+                                        None,
+                                        if has_live { v2::BtnStyle::Secondary } else { v2::BtnStyle::Primary },
+                                        true,
+                                        10,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        ask_clear = true;
+                                    }
+                                } else {
+                                    let (r1, _) = ui.allocate_exact_size(Vec2::new(field_w, 40.0), egui::Sense::hover());
+                                    if v2::button_at(
+                                        ui,
+                                        r1,
+                                        "agy_add_save",
+                                        "Save current login",
+                                        None,
+                                        if has_live { v2::BtnStyle::Primary } else { v2::BtnStyle::Secondary },
+                                        has_live && id_ok,
+                                        10,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        save_live = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    let (r2, _) = ui.allocate_exact_size(Vec2::new(field_w, 40.0), egui::Sense::hover());
+                                    if v2::button_at(
+                                        ui,
+                                        r2,
+                                        "agy_add_clear",
+                                        "Clear live login & add new",
+                                        None,
+                                        if has_live { v2::BtnStyle::Secondary } else { v2::BtnStyle::Primary },
+                                        true,
+                                        10,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        ask_clear = true;
+                                    }
+                                }
+                            });
+
+                        if save_live && !self.preview_mode {
+                            match self.save_current_agy_login(&name_input, &label_input, &note_input) {
+                                Ok(()) => stay_in_add = false,
+                                Err(err) => login_error = Some(err),
+                            }
+                        } else if ask_clear {
+                            self.mode = UiMode::ConfirmClearAgy {
+                                return_to_add: true,
+                                name_input,
+                                label_input,
+                                note_input,
+                                focus_cancel_once: true,
+                            };
+                            return;
+                        }
+                        if stay_in_add {
+                            self.mode = UiMode::AddAccount {
+                                name_input,
+                                label_input,
+                                note_input,
+                                browser_login_active: false,
+                                login_error,
+                            };
+                        }
+                    }
+                    return;
+                }
+
+                // 2b. Antigravity Empty State & Accounts / Manage List (Board 22 & 22b)
+                if in_agy && !matches!(self.mode, UiMode::AddAccount { .. }) {
+                    if !has_profiles {
+                        egui::Frame::new()
+                            .fill(v2::pal().sheet)
+                            .corner_radius(CornerRadius::same(15))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let avail = ui.available_size();
+                                        let (sheet, _) = ui.allocate_exact_size(
+                                            Vec2::new(avail.x, avail.y.max(240.0)),
+                                            egui::Sense::hover(),
+                                        );
+                                        let p = ui.painter();
+                                        let cx = sheet.center().x;
+                                        let y0 = if compact { sheet.min.y + 18.0 } else { sheet.min.y + 84.0 };
+                                        let btn_w = (sheet.width() - 40.0).min(280.0);
+
+                                        if let Some(live_email) = self.agy_live_email.clone() {
+                                            let seed = live_email.split('@').next().unwrap_or("studio");
+                                            v2::paint_avatar(
+                                                p,
+                                                Rect::from_min_size(Pos2::new(cx - 16.0, y0), Vec2::splat(32.0)),
+                                                seed,
+                                                v2::pal().accent,
+                                            );
+                                            p.text(
+                                                Pos2::new(cx, y0 + 44.0),
+                                                egui::Align2::CENTER_TOP,
+                                                "Save this login?",
+                                                v2::font_semibold(21.0),
+                                                v2::pal().ink,
+                                            );
+                                            p.text(
+                                                Pos2::new(cx, y0 + 76.0),
+                                                egui::Align2::CENTER_TOP,
+                                                &live_email,
+                                                v2::font_regular(14.0),
+                                                v2::pal().body,
+                                            );
+                                            let b1 = Rect::from_min_size(Pos2::new(cx - btn_w / 2.0, y0 + 114.0), Vec2::new(btn_w, 38.0));
+                                            if v2::button_at(
+                                                ui,
+                                                b1,
+                                                "agy_empty_save",
+                                                "Save current account",
+                                                None,
+                                                v2::BtnStyle::Primary,
+                                                !is_switching,
+                                                10,
+                                                false,
+                                            )
+                                            .clicked()
+                                                && !self.preview_mode
+                                            {
+                                                if let Err(err) = self.save_current_agy_login("", "", "") {
+                                                    self.footer_banner = Some(FooterBanner::Error(err));
+                                                }
+                                            }
+                                            let b2 = Rect::from_min_size(Pos2::new(cx - btn_w / 2.0, y0 + 162.0), Vec2::new(btn_w, 38.0));
+                                            if v2::button_at(
+                                                ui,
+                                                b2,
+                                                "agy_empty_another",
+                                                "Sign into another account",
+                                                None,
+                                                v2::BtnStyle::Secondary,
+                                                !is_switching,
+                                                10,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.mode = UiMode::ConfirmClearAgy {
+                                                    return_to_add: false,
+                                                    name_input: String::new(),
+                                                    label_input: String::new(),
+                                                    note_input: String::new(),
+                                                    focus_cancel_once: true,
+                                                };
+                                            }
+                                        } else {
+                                            v2::paint_icon(
+                                                p,
+                                                Rect::from_min_size(Pos2::new(cx - 20.0, y0), Vec2::splat(40.0)),
+                                                v2::Icon::Monogram,
+                                                v2::pal().accent,
+                                            );
+                                            p.text(
+                                                Pos2::new(cx, y0 + 54.0),
+                                                egui::Align2::CENTER_TOP,
+                                                "No Antigravity profiles yet",
+                                                v2::font_semibold(20.0),
+                                                v2::pal().ink,
+                                            );
+                                            p.text(
+                                                Pos2::new(cx, y0 + 86.0),
+                                                egui::Align2::CENTER_TOP,
+                                                "Sign in through Antigravity to save a profile.",
+                                                v2::font_regular(13.5),
+                                                v2::pal().body,
+                                            );
+                                            let b1 = Rect::from_min_size(Pos2::new(cx - btn_w / 2.0, y0 + 126.0), Vec2::new(btn_w, 38.0));
+                                            if v2::button_at(
+                                                ui,
+                                                b1,
+                                                "agy_empty_new",
+                                                "Launch Antigravity to sign in",
+                                                None,
+                                                v2::BtnStyle::Primary,
+                                                !is_switching,
+                                                10,
+                                                false,
+                                            )
+                                            .clicked()
+                                                && !self.preview_mode
+                                            {
+                                                self.clear_live_agy_and_add_new("", "", "");
+                                            }
+                                        }
+                                    });
+                            });
+                        return;
+                    }
+
+                    // Antigravity Accounts / Manage List
+                    let mut agy_switch_target: Option<String> = None;
+                    let mut agy_move_req: Option<(String, isize)> = None;
+                    let mut agy_delete_target: Option<String> = None;
+                    let mut agy_commit_rename = false;
+                    let mut agy_cancel_rename = false;
+                    let mut agy_commit_note = false;
+                    let mut agy_cancel_note = false;
+                    let mut agy_focus_after: Option<egui::Id> = None;
+                    let count = self.agy_profiles.len();
+                    let list_snapshot = self.agy_profiles.clone();
+                    let now_sys = SystemTime::now();
+
+                    egui::Frame::new()
+                        .fill(v2::pal().sheet)
+                        .corner_radius(CornerRadius::same(15))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let w = ui.available_width();
+
+                                    for (idx, prof) in list_snapshot.iter().enumerate() {
+                                        let is_active = self.agy_active.as_deref() == Some(prof.name.as_str());
+                                        let is_this_switching = is_switching_agy
+                                            && switching_target.as_deref() == Some(prof.name.as_str());
+                                        let is_renaming = self
+                                            .renaming
+                                            .as_ref()
+                                            .is_some_and(|(n, _)| n == &prof.name);
+                                        let is_editing_note = self
+                                            .editing_note
+                                            .as_ref()
+                                            .is_some_and(|(n, _)| n == &prof.name);
+                                        let is_confirming_del = self.confirm_delete.as_deref() == Some(prof.name.as_str());
+
+                                        let row_h = if in_manage {
+                                            if is_renaming || is_editing_note || is_confirming_del {
+                                                126.0
+                                            } else {
+                                                104.0
+                                            }
+                                        } else {
+                                            88.0
+                                        };
+                                        let (row, _) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::hover());
+                                        let p = ui.painter();
+                                        let rx = row.min.x + 16.0;
+                                        let ry = row.min.y + 16.0;
+
+                                        // 32x32 pixel portrait
+                                        let seed = prof.email_display().split('@').next().unwrap_or(&prof.name);
+                                        let av_color = if is_active { v2::pal().accent } else { v2::pal().ink };
+                                        v2::paint_avatar(
+                                            p,
+                                            Rect::from_min_size(Pos2::new(rx, ry + 2.0), Vec2::splat(32.0)),
+                                            seed,
+                                            av_color,
+                                        );
+
+                                        let tx = rx + 44.0;
+                                        let right_edge = row.max.x - 16.0;
+                                        let name_max_w = (right_edge - tx - 92.0).max(80.0);
+                                        v2::paint_truncated_text(
+                                            ui,
+                                            Pos2::new(tx, ry),
+                                            name_max_w,
+                                            &prof.label,
+                                            v2::font_semibold(15.5),
+                                            v2::pal().ink,
+                                            row,
+                                            &mut self.tooltip_dismissed,
+                                        );
+                                        v2::paint_truncated_text(
+                                            ui,
+                                            Pos2::new(tx, ry + 21.0),
+                                            name_max_w,
+                                            prof.email_display(),
+                                            v2::font_regular(13.0),
+                                            v2::pal().body,
+                                            row,
+                                            &mut self.tooltip_dismissed,
+                                        );
+                                        let p = ui.painter();
+
+                                        if !in_manage {
+                                            // Compact metadata line: Active now / relative time · Note
+                                            let mut parts: Vec<String> = Vec::new();
+                                            if is_active && self.agy_running {
+                                                parts.push("Active now".to_string());
+                                            } else if let Some(lu) = prof.last_used {
+                                                parts.push(agy::format_relative_time(lu, now_sys));
+                                            } else if prof.login.is_some() {
+                                                parts.push("Saved".to_string());
+                                            } else {
+                                                parts.push("Not saved".to_string());
+                                            }
+                                            if is_active && self.agy_sessions > 0 {
+                                                parts.push(format!("{} sessions", self.agy_sessions));
+                                            }
+                                            if !prof.note.is_empty() {
+                                                parts.push(prof.note.clone());
+                                            }
+                                            let meta_line = parts.join("   \u{00B7}   ");
+                                            p.text(
+                                                Pos2::new(tx, ry + 43.0),
+                                                egui::Align2::LEFT_TOP,
+                                                meta_line,
+                                                v2::font_regular(12.0),
+                                                v2::pal().meta,
+                                            );
+
+                                            // Right-aligned Active badge / Switch button
+                                            if is_active {
+                                                let g = p.layout_no_wrap(
+                                                    "Active".to_string(),
+                                                    v2::font_semibold(13.5),
+                                                    v2::pal().accent,
+                                                );
+                                                let ax = right_edge - g.size().x;
+                                                v2::paint_icon(
+                                                    p,
+                                                    Rect::from_min_size(Pos2::new(ax - 20.0, ry + 11.0), Vec2::splat(15.0)),
+                                                    v2::Icon::Tick,
+                                                    v2::pal().accent,
+                                                );
+                                                p.galley(Pos2::new(ax, ry + 9.5), g, v2::pal().accent);
+                                            } else if is_this_switching {
+                                                let g = p.layout_no_wrap(
+                                                    "Switching\u{2026}".to_string(),
+                                                    v2::font_semibold(13.5),
+                                                    v2::pal().body,
+                                                );
+                                                p.galley(Pos2::new(right_edge - g.size().x, ry + 9.5), g, v2::pal().body);
+                                            } else {
+                                                let sw_rect = Rect::from_min_size(
+                                                    Pos2::new(right_edge - 76.0, ry + 4.0),
+                                                    Vec2::new(76.0, 34.0),
+                                                );
+                                                if v2::button_at(
+                                                    ui,
+                                                    sw_rect,
+                                                    ("agy_sw", &prof.name),
+                                                    "Switch",
+                                                    None,
+                                                    v2::BtnStyle::Secondary,
+                                                    !is_switching,
+                                                    10,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    agy_switch_target = Some(prof.name.clone());
+                                                }
+                                            }
+                                        } else {
+                                            // Manage mode: Up/Down arrows on right
+                                            let dn_rect = Rect::from_min_size(
+                                                Pos2::new(right_edge - 28.0, ry + 4.0),
+                                                Vec2::splat(28.0),
+                                            );
+                                            if v2::icon_button_at(
+                                                ui,
+                                                dn_rect,
+                                                ("agy_dn", &prof.name),
+                                                v2::Icon::Down,
+                                                16.0,
+                                                idx + 1 < count,
+                                                false,
+                                                8,
+                                                "Move down",
+                                            )
+                                            .clicked()
+                                            {
+                                                agy_move_req = Some((prof.name.clone(), 1));
+                                            }
+                                            let up_rect = Rect::from_min_size(
+                                                Pos2::new(dn_rect.min.x - 32.0, ry + 4.0),
+                                                Vec2::splat(28.0),
+                                            );
+                                            if v2::icon_button_at(
+                                                ui,
+                                                up_rect,
+                                                ("agy_up", &prof.name),
+                                                v2::Icon::Up,
+                                                16.0,
+                                                idx > 0,
+                                                false,
+                                                8,
+                                                "Move up",
+                                            )
+                                            .clicked()
+                                            {
+                                                agy_move_req = Some((prof.name.clone(), -1));
+                                            }
+
+                                            // Bottom action row (or inline rename / note / delete confirm)
+                                            let ay = ry + 48.0;
+                                            if is_renaming {
+                                                if let Some((_, ref mut draft)) = self.renaming {
+                                                    let input_w = (right_edge - rx - 132.0).max(110.0);
+                                                    let ir = Rect::from_min_size(Pos2::new(rx, ay), Vec2::new(input_w, 32.0));
+                                                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ir));
+                                                    let resp = child.add_sized(
+                                                        ir.size(),
+                                                        egui::TextEdit::singleline(draft).font(v2::font_regular(13.5)),
+                                                    );
+                                                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                        agy_commit_rename = true;
+                                                    }
+                                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                        agy_cancel_rename = true;
+                                                    }
+                                                    let sv = Rect::from_min_size(Pos2::new(ir.max.x + 8.0, ay), Vec2::new(56.0, 32.0));
+                                                    if v2::button_at(ui, sv, ("agy_r_ok", &prof.name), "Save", None, v2::BtnStyle::Primary, true, 8, false).clicked() {
+                                                        agy_commit_rename = true;
+                                                    }
+                                                    let cn = Rect::from_min_size(Pos2::new(sv.max.x + 6.0, ay), Vec2::new(62.0, 32.0));
+                                                    if v2::button_at(ui, cn, ("agy_r_no", &prof.name), "Cancel", None, v2::BtnStyle::Secondary, true, 8, false).clicked() {
+                                                        agy_cancel_rename = true;
+                                                    }
+                                                }
+                                            } else if is_editing_note {
+                                                if let Some((_, ref mut draft)) = self.editing_note {
+                                                    let input_w = (right_edge - rx - 132.0).max(110.0);
+                                                    let ir = Rect::from_min_size(Pos2::new(rx, ay), Vec2::new(input_w, 32.0));
+                                                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ir));
+                                                    let resp = child.add_sized(
+                                                        ir.size(),
+                                                        egui::TextEdit::singleline(draft)
+                                                            .hint_text("Short note")
+                                                            .font(v2::font_regular(13.5)),
+                                                    );
+                                                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                        agy_commit_note = true;
+                                                    }
+                                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                        agy_cancel_note = true;
+                                                    }
+                                                    let sv = Rect::from_min_size(Pos2::new(ir.max.x + 8.0, ay), Vec2::new(56.0, 32.0));
+                                                    if v2::button_at(ui, sv, ("agy_n_ok", &prof.name), "Save", None, v2::BtnStyle::Primary, true, 8, false).clicked() {
+                                                        agy_commit_note = true;
+                                                    }
+                                                    let cn = Rect::from_min_size(Pos2::new(sv.max.x + 6.0, ay), Vec2::new(62.0, 32.0));
+                                                    if v2::button_at(ui, cn, ("agy_n_no", &prof.name), "Cancel", None, v2::BtnStyle::Secondary, true, 8, false).clicked() {
+                                                        agy_cancel_note = true;
+                                                    }
+                                                }
+                                            } else if is_confirming_del {
+                                                ui.painter().text(
+                                                    Pos2::new(rx, ay),
+                                                    egui::Align2::LEFT_TOP,
+                                                    "Delete profile data?",
+                                                    v2::font_semibold(13.0),
+                                                    v2::pal().low,
+                                                );
+                                                ui.painter().text(
+                                                    Pos2::new(rx, ay + 17.0),
+                                                    egui::Align2::LEFT_TOP,
+                                                    format!("Remove {} ({}) from this PC?", prof.label, prof.name),
+                                                    v2::font_regular(12.0),
+                                                    v2::pal().body,
+                                                );
+                                                let del_r = Rect::from_min_size(Pos2::new(right_edge - 68.0, ay + 4.0), Vec2::new(68.0, 32.0));
+                                                if v2::button_at(ui, del_r, ("agy_d_ok", &prof.name), "Delete", None, v2::BtnStyle::Critical, true, 8, false).clicked() {
+                                                    agy_delete_target = Some(prof.name.clone());
+                                                }
+                                                let cn_r = Rect::from_min_size(Pos2::new(del_r.min.x - 74.0, ay + 4.0), Vec2::new(66.0, 32.0));
+                                                if v2::button_at(ui, cn_r, ("agy_d_no", &prof.name), "Cancel", None, v2::BtnStyle::Secondary, true, 8, false).clicked() {
+                                                    self.confirm_delete = None;
+                                                    agy_focus_after = Some(ui.make_persistent_id(("agy_del", &prof.name)));
+                                                }
+                                            } else {
+                                                let b_ren = Rect::from_min_size(Pos2::new(rx, ay), Vec2::new(82.0, 30.0));
+                                                if v2::button_at(ui, b_ren, ("agy_ren", &prof.name), "Rename", Some((v2::Icon::Pencil, 14.0)), v2::BtnStyle::Ghost, true, 8, false).clicked() {
+                                                    self.editing_note = None;
+                                                    self.confirm_delete = None;
+                                                    self.renaming = Some((prof.name.clone(), prof.label.clone()));
+                                                }
+                                                let b_not = Rect::from_min_size(Pos2::new(b_ren.max.x + 6.0, ay), Vec2::new(66.0, 30.0));
+                                                if v2::button_at(ui, b_not, ("agy_not", &prof.name), "Note", Some((v2::Icon::Note, 14.0)), v2::BtnStyle::Ghost, true, 8, false).clicked() {
+                                                    self.renaming = None;
+                                                    self.confirm_delete = None;
+                                                    self.editing_note = Some((prof.name.clone(), prof.note.clone()));
+                                                }
+                                                let b_del = Rect::from_min_size(Pos2::new(b_not.max.x + 6.0, ay), Vec2::new(76.0, 30.0));
+                                                if v2::button_at(ui, b_del, ("agy_del", &prof.name), "Delete", Some((v2::Icon::Trash, 14.0)), v2::BtnStyle::Ghost, true, 8, false).clicked() {
+                                                    self.renaming = None;
+                                                    self.editing_note = None;
+                                                    self.confirm_delete = Some(prof.name.clone());
+                                                }
+                                                if is_active {
+                                                    let g = ui.painter().layout_no_wrap(
+                                                        "Active".to_string(),
+                                                        v2::font_semibold(13.0),
+                                                        v2::pal().accent,
+                                                    );
+                                                    let ax = right_edge - g.size().x;
+                                                    v2::paint_icon(
+                                                        ui.painter(),
+                                                        Rect::from_min_size(Pos2::new(ax - 18.0, ay + 8.0), Vec2::splat(14.0)),
+                                                        v2::Icon::Tick,
+                                                        v2::pal().accent,
+                                                    );
+                                                    ui.painter().galley(Pos2::new(ax, ay + 6.5), g, v2::pal().accent);
+                                                }
+                                            }
+                                        }
+
+                                        if idx + 1 < count {
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_size(Pos2::new(row.min.x + 16.0, row.max.y - 1.0), Vec2::new(w - 32.0, 1.0)),
+                                                CornerRadius::ZERO,
+                                                v2::pal().line,
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+
+                    if let Some((name, delta)) = agy_move_req {
+                        self.move_agy_profile(&name, delta);
+                    }
+                    if agy_commit_rename {
+                        if let Some((name, draft)) = self.renaming.take() {
+                            if !self.preview_mode {
+                                let _ = agy::write_label(&name, &draft);
+                                self.reload_agy_profiles();
+                            }
+                            agy_focus_after = Some(ui.make_persistent_id(("agy_ren", &name)));
+                            self.footer_banner = Some(FooterBanner::Success("Name updated".to_string()));
+                        }
+                    } else if agy_cancel_rename {
+                        if let Some((name, _)) = self.renaming.take() {
+                            agy_focus_after = Some(ui.make_persistent_id(("agy_ren", &name)));
+                        }
+                    }
+                    if agy_commit_note {
+                        if let Some((name, draft)) = self.editing_note.take() {
+                            if !self.preview_mode {
+                                let _ = agy::write_note(&name, &draft);
+                                self.reload_agy_profiles();
+                            }
+                            agy_focus_after = Some(ui.make_persistent_id(("agy_not", &name)));
+                            self.footer_banner = Some(FooterBanner::Success("Note updated".to_string()));
+                        }
+                    } else if agy_cancel_note {
+                        if let Some((name, _)) = self.editing_note.take() {
+                            agy_focus_after = Some(ui.make_persistent_id(("agy_not", &name)));
+                        }
+                    }
+                    if !self.preview_mode {
+                        if let Some(target) = agy_switch_target {
+                            self.begin_agy_switch(target);
+                        }
+                        if let Some(target) = agy_delete_target {
+                            self.delete_agy_profile(&target);
+                            if self.agy_profiles.is_empty() {
+                                self.mode = UiMode::Normal;
+                            }
+                        }
+                    }
+                    if let Some(fid) = agy_focus_after {
+                        self.pending_focus_id = Some(fid);
                     }
                     return;
                 }
@@ -8043,6 +11072,12 @@ impl eframe::App for CodexSwitchApp {
                                                     items.push((s, v2::pal().meta));
                                                 }
                                             }
+                                            if is_active && self.codex_sessions > 0 {
+                                                items.push((
+                                                    format!("{} sessions", self.codex_sessions),
+                                                    v2::pal().meta,
+                                                ));
+                                            }
                                             if !profile.note.is_empty() {
                                                 items.push((profile.note.clone(), v2::pal().meta));
                                             }
@@ -8213,7 +11248,143 @@ fn parse_preview_args() -> (Option<String>, Option<(f32, f32)>, Option<PathBuf>,
     (preview, size, capture, scale)
 }
 
+fn maybe_run_cli() -> Option<i32> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let first = args.first()?.as_str();
+    if matches!(
+        first,
+        "--preview" | "--size" | "--capture" | "--scale"
+    ) {
+        return None;
+    }
+    if !matches!(first, "list" | "status" | "switch" | "agy" | "help" | "-h" | "--help") {
+        return None;
+    }
+    #[cfg(windows)]
+    win32::attach_parent_console();
+
+    let paths = match AppPaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return Some(1);
+        }
+    };
+
+    match first {
+        "help" | "-h" | "--help" => {
+            println!(
+                "Codex Switch {APP_VERSION}\n\
+                 Usage:\n\
+                 \x20 codex-switch                    Launch GUI\n\
+                 \x20 codex-switch list               List saved Codex profiles\n\
+                 \x20 codex-switch status             Show active Codex & Antigravity profiles\n\
+                 \x20 codex-switch switch <id>        Switch Codex auth.json to <id>\n\
+                 \x20 codex-switch agy list           List Antigravity profiles\n\
+                 \x20 codex-switch agy switch <id>    Switch Antigravity login to <id>"
+            );
+            Some(0)
+        }
+        "list" => {
+            let active = load_active_profile(&paths.active_file);
+            let labels = load_kv_map(&paths.labels_file);
+            let names = cred_list_profiles().unwrap_or_default();
+            if names.is_empty() {
+                println!("No saved Codex profiles.");
+            } else {
+                for n in names {
+                    let mark = if active.as_deref() == Some(n.as_str()) { "*" } else { " " };
+                    let lbl = labels.get(&n).map(String::as_str).unwrap_or(&n);
+                    println!("{mark} {n}\t{lbl}");
+                }
+            }
+            Some(0)
+        }
+        "status" => {
+            let codex_active = load_active_profile(&paths.active_file).unwrap_or_else(|| "(none)".to_string());
+            let agy_active = agy::peek_active().unwrap_or_else(|| "(none)".to_string());
+            println!("Codex active:       {codex_active}");
+            println!("Antigravity active: {agy_active}");
+            Some(0)
+        }
+        "switch" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("Usage: codex-switch switch <profile-id>");
+                return Some(2);
+            };
+            if let Err(e) = validate_profile_name(target) {
+                eprintln!("error: {e}");
+                return Some(1);
+            }
+            match cred_load_profile(target) {
+                Ok(Some(buf)) if !buf.is_empty() => {
+                    if let Err(e) = write_auth_json_safe(&paths.auth_json(), buf.as_slice()) {
+                        eprintln!("error: {e}");
+                        return Some(1);
+                    }
+                    let _ = save_active_profile(&paths.active_file, Some(target));
+                    println!("Switched Codex to {target}");
+                    Some(0)
+                }
+                Ok(_) => {
+                    eprintln!("error: profile '{target}' not found");
+                    Some(1)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    Some(1)
+                }
+            }
+        }
+        "agy" => match args.get(1).map(String::as_str) {
+            Some("list") => {
+                let active = agy::peek_active();
+                let profiles = agy::discover_profiles();
+                if profiles.is_empty() {
+                    println!("No Antigravity profiles found.");
+                } else {
+                    for p in profiles {
+                        let mark = if active.as_deref() == Some(p.name.as_str()) { "*" } else { " " };
+                        println!("{mark} {}\t{}\t{}", p.name, p.label, p.email_display());
+                    }
+                }
+                Some(0)
+            }
+            Some("switch") => {
+                let Some(target) = args.get(2) else {
+                    eprintln!("Usage: codex-switch agy switch <Antigravity[N]>");
+                    return Some(2);
+                };
+                if !agy::is_launchable(target) {
+                    eprintln!("error: invalid Antigravity profile ID '{target}'");
+                    return Some(1);
+                }
+                if agy::is_running(false) {
+                    eprintln!("error: close Antigravity before switching from CLI");
+                    return Some(1);
+                }
+                if agy::restore_snapshot(target) {
+                    agy::set_active(target);
+                    println!("Restored Antigravity login for {target}");
+                    Some(0)
+                } else {
+                    eprintln!("error: no saved snapshot for '{target}'");
+                    Some(1)
+                }
+            }
+            _ => {
+                eprintln!("Usage: codex-switch agy [list | switch <id>]");
+                Some(2)
+            }
+        },
+        _ => None,
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    if let Some(code) = maybe_run_cli() {
+        std::process::exit(code);
+    }
     let (preview_screen, custom_size, capture_path, custom_scale) = parse_preview_args();
 
     #[cfg(windows)]
@@ -8620,6 +11791,69 @@ mod tests {
             }
             _ => panic!("expected AddAccount mode to be preserved on save error"),
         }
+    }
+
+    #[test]
+    fn metadata_bundle_roundtrip_excludes_secrets() {
+        let mut c_labels = BTreeMap::new();
+        c_labels.insert("studio".to_string(), "Studio Team".to_string());
+        let mut c_notes = BTreeMap::new();
+        c_notes.insert("studio".to_string(), "Client work".to_string());
+        let c_order = vec!["studio".to_string(), "personal".to_string()];
+
+        let mut a_labels = BTreeMap::new();
+        a_labels.insert("Antigravity2".to_string(), "Work".to_string());
+        let mut a_notes = BTreeMap::new();
+        a_notes.insert("Antigravity2".to_string(), "Side projects".to_string());
+        let a_order = vec!["Antigravity2".to_string()];
+
+        let encoded = encode_metadata_bundle(
+            &c_labels, &c_notes, &c_order, &a_labels, &a_notes, &a_order,
+        );
+        assert!(!encoded.contains("refresh_token"));
+        assert!(!encoded.contains("access_token"));
+        assert!(!encoded.contains("eyJ"));
+
+        let (mut c_l2, mut c_n2, mut c_o2) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+        let (mut a_l2, mut a_n2, mut a_o2) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+        let n = apply_metadata_bundle(
+            &encoded, &mut c_l2, &mut c_n2, &mut c_o2, &mut a_l2, &mut a_n2, &mut a_o2,
+        );
+        assert_eq!(n, 6);
+        assert_eq!(c_l2.get("studio").map(String::as_str), Some("Studio Team"));
+        assert_eq!(a_l2.get("Antigravity2").map(String::as_str), Some("Work"));
+        assert_eq!(c_o2, c_order);
+        assert_eq!(a_o2, a_order);
+    }
+
+    #[test]
+    fn agy_profile_helpers_match_agy_switch() {
+        assert!(agy::is_launchable("Antigravity"));
+        assert!(agy::is_launchable("antigravity"));
+        assert!(agy::is_launchable("Antigravity2"));
+        assert!(agy::is_launchable("Antigravity10"));
+        assert!(!agy::is_launchable("Antigravity IDE"));
+        assert!(!agy::is_launchable("../Antigravity"));
+        assert!(agy::profile_order("Antigravity") < agy::profile_order("Antigravity2"));
+        assert!(agy::profile_order("Antigravity2") < agy::profile_order("Antigravity10"));
+        assert_eq!(
+            agy::account_from_storage(r#"{"agy.onboarding.lastLoginUsername": "user@example.com"}"#)
+                .as_deref(),
+            Some("user@example.com")
+        );
+        let live = agy::AgySnapshot {
+            user: "antigravity-unified".to_string(),
+            email: "a@example.com".to_string(),
+            blob: ZeroizingBuf::new(b"tok".to_vec()),
+        };
+        assert!(!agy::should_clear_live_for_unsaved("a@example.com", Some(&live)));
+        assert!(agy::should_clear_live_for_unsaved("b@example.com", Some(&live)));
+        let now = SystemTime::now();
+        assert_eq!(agy::format_relative_time(now, now), "just now");
+        assert_eq!(
+            agy::format_relative_time(now - Duration::from_secs(7200), now),
+            "2h ago"
+        );
     }
 
     #[test]
