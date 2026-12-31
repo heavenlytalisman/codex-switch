@@ -792,6 +792,53 @@ mod win32 {
         }
     }
 
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            pv_attr: *const core::ffi::c_void,
+            cb_attr: u32,
+        ) -> i32;
+    }
+
+    pub fn style_and_place_tray_popup(
+        title: &str,
+        x_px: i32,
+        y_px: i32,
+        w_px: i32,
+        h_px: i32,
+        border_bgr: u32,
+    ) -> bool {
+        let wide = to_wide(title);
+        let hwnd = unsafe { FindWindowW(ptr::null(), wide.as_ptr()) };
+        if hwnd == 0 {
+            return false;
+        }
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWCP_ROUND: u32 = 2;
+        const HWND_TOPMOST: isize = -1;
+        const SWP_SHOWWINDOW: u32 = 0x0040;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&DWMWCP_ROUND as *const u32) as *const core::ffi::c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_bgr as *const u32) as *const core::ffi::c_void,
+                4,
+            );
+            SetWindowPos(hwnd, HWND_TOPMOST, x_px, y_px, w_px, h_px, SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
     #[link(name = "winhttp")]
     extern "system" {
         fn WinHttpOpen(
@@ -7555,29 +7602,27 @@ impl CodexSwitchApp {
         }
         h += 3.0 * 32.0; // Refresh Codex usage, Open Codex Switch, Quit
 
-        // winit positions & sizes viewports in native OS logical points, not custom egui zoom.
-        let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0).max(1.0);
-        let zoom = (ctx.pixels_per_point() / native_ppp).clamp(0.75, 1.5);
-        let win_w = w * zoom;
-        let win_h = h * zoom;
-        let work_r = popup.work_right as f32 / native_ppp;
-        let work_b = popup.work_bottom as f32 / native_ppp;
-        let cur_x = popup.cursor_x as f32 / native_ppp;
-        let cur_y = popup.cursor_y as f32 / native_ppp;
-        let max_x = (work_r - win_w - 8.0).max(8.0);
-        let max_y = (work_b - win_h - 8.0).max(8.0);
-        let pos_x = (cur_x - win_w + 20.0).clamp(8.0, max_x);
-        let pos_y = (cur_y - win_h - 8.0).clamp(8.0, max_y);
+        // egui-winit multiplies with_position and with_inner_size by ctx.pixels_per_point().
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let w_px = (w * ppp).round() as i32;
+        let h_px = (h * ppp).round() as i32;
+        let pad_px = (8.0 * ppp).round() as i32;
+        let max_x_px = (popup.work_right - w_px - pad_px).max(pad_px);
+        let max_y_px = (popup.work_bottom - h_px - pad_px).max(pad_px);
+        let x_px = (popup.cursor_x - w_px / 2).clamp(pad_px, max_x_px);
+        let y_px = (popup.cursor_y - h_px - pad_px).clamp(pad_px, max_y_px);
+
+        let pos_x = x_px as f32 / ppp;
+        let pos_y = y_px as f32 / ppp;
 
         let vp_id = egui::ViewportId::from_hash_of("v2_tray_menu");
         let builder = egui::ViewportBuilder::default()
             .with_title("Codex Switch Tray Menu")
             .with_decorations(false)
             .with_resizable(false)
-            .with_transparent(true)
             .with_taskbar(false)
             .with_always_on_top()
-            .with_inner_size([win_w, win_h])
+            .with_inner_size([w, h])
             .with_position([pos_x, pos_y]);
 
         let mut action: Option<u8> = None; // 1=open, 2=refresh, 3=quit
@@ -7586,9 +7631,22 @@ impl CodexSwitchApp {
         let mut close_popup = false;
 
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+            let pal = v2::pal();
             if !popup.focus_requested {
+                let bgr = (pal.edge.r() as u32)
+                    | ((pal.edge.g() as u32) << 8)
+                    | ((pal.edge.b() as u32) << 16);
+                if win32::style_and_place_tray_popup(
+                    "Codex Switch Tray Menu",
+                    x_px,
+                    y_px,
+                    w_px,
+                    h_px,
+                    bgr,
+                ) {
+                    popup.focus_requested = true;
+                }
                 vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                popup.focus_requested = true;
             }
             let focused = vctx.input(|i| i.focused);
             let esc = vctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -7596,13 +7654,10 @@ impl CodexSwitchApp {
                 close_popup = true;
             }
 
-            let pal = v2::pal();
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
                         .fill(pal.sheet)
-                        .stroke(egui::Stroke::new(1.0_f32, pal.edge))
-                        .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(8, 9)),
                 )
                 .show(vctx, |ui| {
