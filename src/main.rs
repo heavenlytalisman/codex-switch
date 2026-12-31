@@ -4895,8 +4895,12 @@ impl CodexSwitchApp {
             &agy_notes,
             &agy_order,
         );
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("codex-switch-metadata.txt");
         match fs::write(&path, body) {
-            Ok(()) => self.set_status(format!("Exported metadata to {}", path.display()), false),
+            Ok(()) => self.set_status(format!("Exported metadata to {fname}"), false),
             Err(e) => self.set_status(format!("Export failed: {e}"), true),
         }
     }
@@ -7960,6 +7964,7 @@ impl eframe::App for CodexSwitchApp {
             self.renaming = None;
             self.editing_note = None;
             self.confirm_delete = None;
+            self.footer_banner = None;
             self.mode = UiMode::Settings;
         } else if clicked_manage {
             self.renaming = None;
@@ -8194,20 +8199,26 @@ impl eframe::App for CodexSwitchApp {
                     return;
                 }
 
-                // 3. Settings footer
+                // 3. Settings footer (Board 25: show Export/Import feedback when present)
                 if in_settings {
+                    let (ic, msg, col) = match &self.footer_banner {
+                        Some(FooterBanner::Success(m)) => (v2::Icon::Tick, m.as_str(), v2::pal().accent),
+                        Some(FooterBanner::Error(m)) => (v2::Icon::Alert, m.as_str(), v2::pal().low),
+                        Some(FooterBanner::Info(m)) => (v2::Icon::Desktop, m.as_str(), v2::pal().body),
+                        _ => (v2::Icon::Tick, "Changes save automatically", v2::pal().meta),
+                    };
                     v2::paint_icon(
                         p,
                         Rect::from_min_size(Pos2::new(left, cy - 8.0), Vec2::splat(16.0)),
-                        v2::Icon::Tick,
-                        v2::pal().meta,
+                        ic,
+                        col,
                     );
                     p.text(
                         Pos2::new(left + 23.0, cy - 9.0),
                         egui::Align2::LEFT_TOP,
-                        "Changes save automatically",
+                        msg,
                         v2::font_regular(13.0),
-                        v2::pal().meta,
+                        col,
                     );
                     return;
                 }
@@ -9200,12 +9211,15 @@ impl eframe::App for CodexSwitchApp {
                             ui.painter().rect_filled(c5, CornerRadius::same(15), v2::pal().sheet);
 
                             let meta_y0 = if cfg!(windows) {
+                                let hk_on = self.settings.tray_enabled;
+                                let hk_title_col = if hk_on { v2::pal().ink } else { v2::pal().meta };
+                                let hk_body_col = if hk_on { v2::pal().body } else { v2::pal().meta };
                                 ui.painter().text(
                                     Pos2::new(c5.min.x + 16.0, c5.min.y + 18.0),
                                     egui::Align2::LEFT_TOP,
                                     "Global shortcut",
                                     v2::font_semibold(15.0),
-                                    v2::pal().ink,
+                                    hk_title_col,
                                 );
                                 // Keycap badge: Ctrl + Alt + S
                                 let cap_r = Rect::from_min_size(
@@ -9216,13 +9230,13 @@ impl eframe::App for CodexSwitchApp {
                                 ui.painter().rect_stroke(
                                     cap_r,
                                     CornerRadius::same(6),
-                                    egui::Stroke::new(1.0_f32, v2::pal().edge),
+                                    egui::Stroke::new(1.0_f32, if hk_on { v2::pal().edge } else { v2::pal().line }),
                                     egui::StrokeKind::Inside,
                                 );
                                 let cap_g = ui.painter().layout_no_wrap(
                                     "Ctrl + Alt + S".to_string(),
                                     v2::font_regular(12.0),
-                                    v2::pal().body,
+                                    hk_body_col,
                                 );
                                 ui.painter().galley(
                                     Pos2::new(
@@ -9230,17 +9244,22 @@ impl eframe::App for CodexSwitchApp {
                                         cap_r.center().y - cap_g.size().y / 2.0,
                                     ),
                                     cap_g,
-                                    v2::pal().body,
+                                    hk_body_col,
                                 );
+                                let hk_help = if hk_on {
+                                    "Open Codex Switch from any window."
+                                } else {
+                                    "Turn the tray icon on to use the global shortcut."
+                                };
                                 ui.painter().text(
                                     Pos2::new(c5.min.x + 16.0, c5.min.y + 44.0),
                                     egui::Align2::LEFT_TOP,
-                                    "Open Codex Switch from any window.",
+                                    hk_help,
                                     v2::font_regular(13.0),
-                                    v2::pal().body,
+                                    hk_body_col,
                                 );
                                 let t_hk = Rect::from_min_size(Pos2::new(c5.max.x - 60.0, c5.min.y + 26.0), Vec2::new(44.0, 26.0));
-                                if v2::toggle_switch(ui, t_hk, "set_hotkey", &mut self.settings.global_hotkey) {
+                                if v2::toggle_switch_enabled(ui, t_hk, "set_hotkey", &mut self.settings.global_hotkey, hk_on) {
                                     changed = true;
                                     #[cfg(windows)]
                                     if let Some(tray) = &self.tray {
@@ -9274,10 +9293,12 @@ impl eframe::App for CodexSwitchApp {
                             let exp_r = Rect::from_min_size(Pos2::new(c5.min.x + 16.0, meta_y0 + 68.0), Vec2::new(86.0, 32.0));
                             if v2::button_at(ui, exp_r, "set_export_meta", "Export\u{2026}", None, v2::BtnStyle::Secondary, true, 8, false).clicked() {
                                 do_export = true;
+                                self.pending_focus_id = Some(ui.make_persistent_id("set_export_meta"));
                             }
                             let imp_r = Rect::from_min_size(Pos2::new(exp_r.max.x + 8.0, meta_y0 + 68.0), Vec2::new(86.0, 32.0));
                             if v2::button_at(ui, imp_r, "set_import_meta", "Import\u{2026}", None, v2::BtnStyle::Secondary, true, 8, false).clicked() {
                                 do_import = true;
+                                self.pending_focus_id = Some(ui.make_persistent_id("set_import_meta"));
                             }
                             if do_export && !self.preview_mode {
                                 self.export_metadata();
