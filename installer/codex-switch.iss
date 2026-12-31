@@ -1,5 +1,5 @@
 #define MyAppName "Codex Switch"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "heavenlytalisman"
 #define MyAppURL "https://github.com/heavenlytalisman/codex-switch"
 #define MyAppExeName "codex-switch.exe"
