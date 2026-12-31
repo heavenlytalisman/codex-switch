@@ -346,7 +346,6 @@ mod win32 {
     pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     pub const WM_CLOSE: u32 = 0x0010;
     pub const WM_DESTROY: u32 = 0x0002;
-    pub const WM_COMMAND: u32 = 0x0111;
     pub const WM_APP: u32 = 0x8000;
     pub const WM_TRAY: u32 = WM_APP + 1;
     pub const WM_LBUTTONUP: usize = 0x0202;
@@ -381,17 +380,9 @@ mod win32 {
     const NIF_TIP: u32 = 0x0000_0004;
     const NIF_INFO: u32 = 0x0000_0010;
     const NIIF_INFO: u32 = 0x0000_0001;
-    const MF_STRING: u32 = 0x0000_0000;
-    const MF_SEPARATOR: u32 = 0x0000_0800;
-    const TPM_BOTTOMALIGN: u32 = 0x0020;
-    const TPM_LEFTALIGN: u32 = 0x0000;
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTSIZE: u32 = 0x0000_0040;
     const HWND_MESSAGE: isize = -3;
-
-    const MENU_OPEN: usize = 1001;
-    const MENU_REFRESH: usize = 1002;
-    const MENU_QUIT: usize = 1003;
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -640,18 +631,6 @@ mod win32 {
         fn TranslateMessage(msg: *const MSG) -> i32;
         fn DispatchMessageW(msg: *const MSG) -> isize;
         fn PostQuitMessage(exit_code: i32);
-        fn CreatePopupMenu() -> isize;
-        fn AppendMenuW(menu: isize, flags: u32, id: usize, item: *const u16) -> i32;
-        fn TrackPopupMenu(
-            menu: isize,
-            flags: u32,
-            x: i32,
-            y: i32,
-            reserved: i32,
-            hwnd: isize,
-            rect: *const RECT,
-        ) -> i32;
-        fn DestroyMenu(menu: isize) -> i32;
         fn GetCursorPos(pt: *mut POINT) -> i32;
         fn LoadImageW(
             inst: isize,
@@ -1561,17 +1540,12 @@ mod win32 {
     #[derive(Clone, Debug)]
     pub enum TrayEvent {
         OpenWindow,
-        RefreshNow,
-        QuitApp,
-        SwitchCodex(String),
-        SwitchAgy(String),
-    }
-
-    #[derive(Clone, Default)]
-    pub struct TrayMenuState {
-        pub codex: Vec<(String, String, bool)>, // (id, display_text, is_active)
-        pub agy: Vec<(String, String, bool)>,
-        pub show_agy: bool,
+        OpenMenu {
+            x: i32,
+            y: i32,
+            work_right: i32,
+            work_bottom: i32,
+        },
     }
 
     const WM_HOTKEY: u32 = 0x0312;
@@ -1580,25 +1554,14 @@ mod win32 {
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
     const VK_S: u32 = 0x53;
-    const MF_GRAYED: u32 = 0x0001;
-    const MF_CHECKED: u32 = 0x0008;
-    const MENU_CODEX_BASE: usize = 2000;
-    const MENU_AGY_BASE: usize = 3000;
 
     static TRAY_TX: std::sync::Mutex<Option<mpsc::Sender<TrayEvent>>> =
         std::sync::Mutex::new(None);
     static TRAY_CTX: std::sync::Mutex<Option<egui::Context>> = std::sync::Mutex::new(None);
-    static TRAY_MENU: std::sync::Mutex<Option<TrayMenuState>> = std::sync::Mutex::new(None);
 
     pub fn set_tray_egui_ctx(ctx: egui::Context) {
         if let Ok(mut guard) = TRAY_CTX.lock() {
             *guard = Some(ctx);
-        }
-    }
-
-    pub fn set_tray_menu_state(state: TrayMenuState) {
-        if let Ok(mut guard) = TRAY_MENU.lock() {
-            *guard = Some(state);
         }
     }
 
@@ -1642,99 +1605,22 @@ mod win32 {
                     focus_main_window();
                     emit_tray_event(TrayEvent::OpenWindow);
                 } else if event == WM_RBUTTONUP {
-                    let menu = CreatePopupMenu();
-                    if menu != 0 {
-                        let state = TRAY_MENU
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .unwrap_or_default();
-
-                        if !state.codex.is_empty() {
-                            let hdr = to_wide("Codex");
-                            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
-                            for (i, (_, text, active)) in state.codex.iter().take(20).enumerate() {
-                                let w = to_wide(text);
-                                let flags = MF_STRING | if *active { MF_CHECKED } else { 0 };
-                                AppendMenuW(menu, flags, MENU_CODEX_BASE + i, w.as_ptr());
-                            }
-                            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-                        }
-
-                        if state.show_agy && !state.agy.is_empty() {
-                            let hdr = to_wide("Antigravity");
-                            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
-                            for (i, (_, text, active)) in state.agy.iter().take(20).enumerate() {
-                                let w = to_wide(text);
-                                let flags = MF_STRING | if *active { MF_CHECKED } else { 0 };
-                                AppendMenuW(menu, flags, MENU_AGY_BASE + i, w.as_ptr());
-                            }
-                            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-                        }
-
-                        let refresh = to_wide("Refresh Codex usage");
-                        let open = to_wide("Open Codex Switch");
-                        let quit = to_wide("Quit");
-                        AppendMenuW(menu, MF_STRING, MENU_REFRESH, refresh.as_ptr());
-                        AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
-                        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-                        AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
-
-                        let mut pt = POINT::default();
-                        GetCursorPos(&mut pt);
-                        SetForegroundWindow(hwnd);
-                        TrackPopupMenu(
-                            menu,
-                            TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-                            pt.x,
-                            pt.y,
-                            0,
-                            hwnd,
-                            ptr::null(),
-                        );
-                        DestroyMenu(menu);
-                    }
-                }
-                0
-            }
-            WM_COMMAND => {
-                let id = wparam & 0xFFFF;
-                match id {
-                    MENU_OPEN => {
-                        focus_main_window();
-                        emit_tray_event(TrayEvent::OpenWindow);
-                    }
-                    MENU_REFRESH => {
-                        emit_tray_event(TrayEvent::RefreshNow);
-                    }
-                    MENU_QUIT => {
-                        emit_tray_event(TrayEvent::QuitApp);
-                    }
-                    n if (MENU_CODEX_BASE..MENU_AGY_BASE).contains(&n) => {
-                        let idx = n - MENU_CODEX_BASE;
-                        if let Some((name, _, active)) = TRAY_MENU
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().and_then(|s| s.codex.get(idx).cloned()))
-                        {
-                            if !active {
-                                emit_tray_event(TrayEvent::SwitchCodex(name));
-                            }
-                        }
-                    }
-                    n if n >= MENU_AGY_BASE => {
-                        let idx = n - MENU_AGY_BASE;
-                        if let Some((name, _, active)) = TRAY_MENU
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().and_then(|s| s.agy.get(idx).cloned()))
-                        {
-                            if !active {
-                                emit_tray_event(TrayEvent::SwitchAgy(name));
-                            }
-                        }
-                    }
-                    _ => {}
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt);
+                    let mut work = RECT::default();
+                    const SPI_GETWORKAREA: u32 = 0x0030;
+                    let _ = SystemParametersInfoW(
+                        SPI_GETWORKAREA,
+                        0,
+                        (&mut work as *mut RECT) as *mut core::ffi::c_void,
+                        0,
+                    );
+                    emit_tray_event(TrayEvent::OpenMenu {
+                        x: pt.x,
+                        y: pt.y,
+                        work_right: work.right,
+                        work_bottom: work.bottom,
+                    });
                 }
                 0
             }
@@ -4692,6 +4578,17 @@ enum UiMode {
     },
 }
 
+#[cfg(windows)]
+#[derive(Clone)]
+struct TrayMenuPopup {
+    cursor_x: i32,
+    cursor_y: i32,
+    work_right: i32,
+    work_bottom: i32,
+    opened_at: Instant,
+    focus_requested: bool,
+}
+
 struct CodexSwitchApp {
     paths: AppPaths,
     settings: AppSettings,
@@ -4740,6 +4637,8 @@ struct CodexSwitchApp {
     tray: Option<win32::TrayController>,
     #[cfg(windows)]
     tray_rx: Option<mpsc::Receiver<win32::TrayEvent>>,
+    #[cfg(windows)]
+    tray_menu_popup: Option<TrayMenuPopup>,
 }
 
 impl CodexSwitchApp {
@@ -4826,52 +4725,17 @@ impl CodexSwitchApp {
             tray,
             #[cfg(windows)]
             tray_rx,
+            #[cfg(windows)]
+            tray_menu_popup: None,
         };
         app.snapshot_live_to_active();
         app.reload_profiles();
         app.reload_agy_profiles();
         app.poll_processes();
-        #[cfg(windows)]
-        app.sync_tray_menu();
         if !app.profiles.is_empty() {
             app.trigger_usage_refresh();
         }
         app
-    }
-
-    #[cfg(windows)]
-    fn sync_tray_menu(&self) {
-        let codex = self
-            .profiles
-            .iter()
-            .map(|p| {
-                let active = self.active_profile.as_deref() == Some(p.name.as_str());
-                let text = if let Some(u) = self.usage_map.get(&p.name) {
-                    match (u.five_hour_remaining_pct, u.weekly_remaining_pct) {
-                        (Some(h5), Some(w7)) => format!("{} \u{00B7} {h5}% / {w7}%", p.label),
-                        (Some(h5), None) => format!("{} \u{00B7} {h5}%", p.label),
-                        (None, Some(w7)) => format!("{} \u{00B7} {w7}%", p.label),
-                        (None, None) => p.label.clone(),
-                    }
-                } else {
-                    p.label.clone()
-                };
-                (p.name.clone(), text, active)
-            })
-            .collect();
-        let agy = self
-            .agy_profiles
-            .iter()
-            .map(|p| {
-                let active = self.agy_active.as_deref() == Some(p.name.as_str());
-                (p.name.clone(), p.label.clone(), active)
-            })
-            .collect();
-        win32::set_tray_menu_state(win32::TrayMenuState {
-            codex,
-            agy,
-            show_agy: self.settings.show_antigravity,
-        });
     }
 
     fn export_metadata(&mut self) {
@@ -4971,8 +4835,6 @@ impl CodexSwitchApp {
                 }
             }
         }
-        #[cfg(windows)]
-        self.sync_tray_menu();
     }
 
     fn agy_display_label(&self, name: &str) -> String {
@@ -5407,7 +5269,6 @@ impl CodexSwitchApp {
             "Codex Switch".to_string()
         };
         tray.set_tooltip(&tip);
-        self.sync_tray_menu();
     }
 
     fn trigger_usage_refresh(&mut self) {
@@ -7640,6 +7501,234 @@ impl CodexSwitchApp {
             tray: None,
             #[cfg(windows)]
             tray_rx: None,
+            #[cfg(windows)]
+            tray_menu_popup: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn render_tray_menu_popup(&mut self, ctx: &egui::Context) {
+        let Some(mut popup) = self.tray_menu_popup.clone() else {
+            return;
+        };
+
+        let codex_items: Vec<(String, String, bool)> = self
+            .profiles
+            .iter()
+            .take(16)
+            .map(|p| {
+                let active = self.active_profile.as_deref() == Some(p.name.as_str());
+                let text = if let Some(u) = self.usage_map.get(&p.name) {
+                    match (u.five_hour_remaining_pct, u.weekly_remaining_pct) {
+                        (Some(h5), Some(w7)) => format!("{} \u{00B7} {h5}% / {w7}%", p.label),
+                        (Some(h5), None) => format!("{} \u{00B7} {h5}%", p.label),
+                        (None, Some(w7)) => format!("{} \u{00B7} {w7}%", p.label),
+                        (None, None) => p.label.clone(),
+                    }
+                } else {
+                    p.label.clone()
+                };
+                (p.name.clone(), text, active)
+            })
+            .collect();
+
+        let agy_items: Vec<(String, String, bool)> = if self.settings.show_antigravity {
+            self.agy_profiles
+                .iter()
+                .take(16)
+                .map(|p| {
+                    let active = self.agy_active.as_deref() == Some(p.name.as_str());
+                    (p.name.clone(), p.label.clone(), active)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let w = 236.0_f32;
+        let mut h = 18.0_f32; // top + bottom padding
+        if !codex_items.is_empty() {
+            h += 24.0 + codex_items.len() as f32 * 32.0 + 13.0;
+        }
+        if !agy_items.is_empty() {
+            h += 24.0 + agy_items.len() as f32 * 32.0 + 13.0;
+        }
+        h += 3.0 * 32.0; // Refresh Codex usage, Open Codex Switch, Quit
+
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let max_x = ((popup.work_right as f32 / ppp) - w - 8.0).max(8.0);
+        let max_y = ((popup.work_bottom as f32 / ppp) - h - 8.0).max(8.0);
+        let pos_x = ((popup.cursor_x as f32 / ppp) - w * 0.5).clamp(8.0, max_x);
+        let pos_y = ((popup.cursor_y as f32 / ppp) - h - 8.0).clamp(8.0, max_y);
+
+        let vp_id = egui::ViewportId::from_hash_of("v2_tray_menu");
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Codex Switch Tray Menu")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_always_on_top()
+            .with_inner_size([w, h])
+            .with_position([pos_x, pos_y]);
+
+        let mut action: Option<u8> = None; // 1=open, 2=refresh, 3=quit
+        let mut switch_codex: Option<String> = None;
+        let mut switch_agy: Option<String> = None;
+        let mut close_popup = false;
+
+        ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+            if !popup.focus_requested {
+                vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                popup.focus_requested = true;
+            }
+            let focused = vctx.input(|i| i.focused);
+            let esc = vctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc || (!focused && popup.opened_at.elapsed() >= Duration::from_millis(350)) {
+                close_popup = true;
+            }
+
+            let pal = v2::pal();
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.sheet)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.edge))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(8, 9)),
+                )
+                .show(vctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let row_w = ui.available_width();
+
+                    let draw_header = |ui: &mut egui::Ui, title: &str| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), egui::Sense::hover());
+                        ui.painter().text(
+                            Pos2::new(r.min.x + 28.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            v2::font_regular(12.0),
+                            pal.meta,
+                        );
+                    };
+
+                    let draw_divider = |ui: &mut egui::Ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(row_w, 13.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(r.min.x + 6.0, r.center().y),
+                                Vec2::new((row_w - 12.0).max(10.0), 1.0),
+                            ),
+                            CornerRadius::ZERO,
+                            pal.line,
+                        );
+                    };
+
+                    let draw_item = |ui: &mut egui::Ui,
+                                     id: egui::Id,
+                                     label: &str,
+                                     active: bool|
+                     -> bool {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 32.0), egui::Sense::click());
+                        let _ = id;
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(r, CornerRadius::same(7), pal.hover);
+                        }
+                        if active {
+                            v2::paint_icon(
+                                ui.painter(),
+                                Rect::from_min_size(
+                                    Pos2::new(r.min.x + 8.0, r.center().y - 7.0),
+                                    Vec2::splat(14.0),
+                                ),
+                                v2::Icon::Tick,
+                                pal.accent,
+                            );
+                        }
+                        let font = if active {
+                            v2::font_semibold(13.0)
+                        } else {
+                            v2::font_regular(13.0)
+                        };
+                        ui.painter().text(
+                            Pos2::new(r.min.x + 28.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            font,
+                            pal.ink,
+                        );
+                        resp.clicked()
+                    };
+
+                    if !codex_items.is_empty() {
+                        draw_header(ui, "Codex");
+                        for (id, text, active) in &codex_items {
+                            if draw_item(ui, ui.make_persistent_id(("tm_c", id)), text, *active) {
+                                if !*active {
+                                    switch_codex = Some(id.clone());
+                                }
+                                close_popup = true;
+                            }
+                        }
+                        draw_divider(ui);
+                    }
+
+                    if !agy_items.is_empty() {
+                        draw_header(ui, "Antigravity");
+                        for (id, text, active) in &agy_items {
+                            if draw_item(ui, ui.make_persistent_id(("tm_a", id)), text, *active) {
+                                if !*active {
+                                    switch_agy = Some(id.clone());
+                                }
+                                close_popup = true;
+                            }
+                        }
+                        draw_divider(ui);
+                    }
+
+                    if draw_item(ui, ui.make_persistent_id("tm_ref"), "Refresh Codex usage", false) {
+                        action = Some(2);
+                        close_popup = true;
+                    }
+                    if draw_item(ui, ui.make_persistent_id("tm_open"), "Open Codex Switch", false) {
+                        action = Some(1);
+                        close_popup = true;
+                    }
+                    if draw_item(ui, ui.make_persistent_id("tm_quit"), "Quit", false) {
+                        action = Some(3);
+                        close_popup = true;
+                    }
+                });
+        });
+
+        if close_popup {
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::Close);
+            self.tray_menu_popup = None;
+        } else {
+            self.tray_menu_popup = Some(popup);
+        }
+
+        if let Some(name) = switch_codex {
+            self.active_tab = AppTab::Codex;
+            self.begin_switch(name);
+        } else if let Some(name) = switch_agy {
+            self.active_tab = AppTab::Antigravity;
+            self.begin_agy_switch(name);
+        } else if let Some(act) = action {
+            match act {
+                1 => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                2 => self.trigger_usage_refresh(),
+                3 => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -7739,27 +7828,30 @@ impl eframe::App for CodexSwitchApp {
                 for ev in tray_events {
                     match ev {
                         win32::TrayEvent::OpenWindow => {
+                            self.tray_menu_popup = None;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         }
-                        win32::TrayEvent::RefreshNow => {
-                            self.trigger_usage_refresh();
-                        }
-                        win32::TrayEvent::QuitApp => {
-                            self.quitting = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        win32::TrayEvent::SwitchCodex(name) => {
-                            self.active_tab = AppTab::Codex;
-                            self.begin_switch(name);
-                        }
-                        win32::TrayEvent::SwitchAgy(name) => {
-                            self.active_tab = AppTab::Antigravity;
-                            self.begin_agy_switch(name);
+                        win32::TrayEvent::OpenMenu {
+                            x,
+                            y,
+                            work_right,
+                            work_bottom,
+                        } => {
+                            self.tray_menu_popup = Some(TrayMenuPopup {
+                                cursor_x: x,
+                                cursor_y: y,
+                                work_right,
+                                work_bottom,
+                                opened_at: Instant::now(),
+                                focus_requested: false,
+                            });
+                            ctx.request_repaint();
                         }
                     }
                 }
+                self.render_tray_menu_popup(ctx);
             }
             // Intercept window X button to minimize to system tray when a tray icon is active
             if ctx.input(|i| i.viewport().close_requested())
@@ -9169,8 +9261,6 @@ impl eframe::App for CodexSwitchApp {
                                 } else if !self.preview_mode {
                                     self.reload_agy_profiles();
                                 }
-                                #[cfg(windows)]
-                                self.sync_tray_menu();
                             }
 
                             // Divider
