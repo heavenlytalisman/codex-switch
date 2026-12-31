@@ -7545,7 +7545,7 @@ impl CodexSwitchApp {
             Vec::new()
         };
 
-        let w = 236.0_f32;
+        let w = 256.0_f32;
         let mut h = 18.0_f32; // top + bottom padding
         if !codex_items.is_empty() {
             h += 24.0 + codex_items.len() as f32 * 32.0 + 13.0;
@@ -7555,11 +7555,19 @@ impl CodexSwitchApp {
         }
         h += 3.0 * 32.0; // Refresh Codex usage, Open Codex Switch, Quit
 
-        let ppp = ctx.pixels_per_point().max(1.0);
-        let max_x = ((popup.work_right as f32 / ppp) - w - 8.0).max(8.0);
-        let max_y = ((popup.work_bottom as f32 / ppp) - h - 8.0).max(8.0);
-        let pos_x = ((popup.cursor_x as f32 / ppp) - w * 0.5).clamp(8.0, max_x);
-        let pos_y = ((popup.cursor_y as f32 / ppp) - h - 8.0).clamp(8.0, max_y);
+        // winit positions & sizes viewports in native OS logical points, not custom egui zoom.
+        let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0).max(1.0);
+        let zoom = (ctx.pixels_per_point() / native_ppp).clamp(0.75, 1.5);
+        let win_w = w * zoom;
+        let win_h = h * zoom;
+        let work_r = popup.work_right as f32 / native_ppp;
+        let work_b = popup.work_bottom as f32 / native_ppp;
+        let cur_x = popup.cursor_x as f32 / native_ppp;
+        let cur_y = popup.cursor_y as f32 / native_ppp;
+        let max_x = (work_r - win_w - 8.0).max(8.0);
+        let max_y = (work_b - win_h - 8.0).max(8.0);
+        let pos_x = (cur_x - win_w + 20.0).clamp(8.0, max_x);
+        let pos_y = (cur_y - win_h - 8.0).clamp(8.0, max_y);
 
         let vp_id = egui::ViewportId::from_hash_of("v2_tray_menu");
         let builder = egui::ViewportBuilder::default()
@@ -7569,7 +7577,7 @@ impl CodexSwitchApp {
             .with_transparent(true)
             .with_taskbar(false)
             .with_always_on_top()
-            .with_inner_size([w, h])
+            .with_inner_size([win_w, win_h])
             .with_position([pos_x, pos_y]);
 
         let mut action: Option<u8> = None; // 1=open, 2=refresh, 3=quit
@@ -7746,6 +7754,10 @@ impl CodexSwitchApp {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for CodexSwitchApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Sync active light/dark theme palette
         let want_light = self.settings.theme_mode.is_light();
