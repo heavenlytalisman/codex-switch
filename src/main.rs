@@ -15,10 +15,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const APP_TITLE: &str = "Codex Switch";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg_attr(not(windows), allow(dead_code))]
 const CRED_PREFIX: &str = "codex-switch:";
+#[cfg_attr(not(windows), allow(dead_code))]
 const CHUNK_MAGIC: &[u8; 4] = b"CSW1";
+#[cfg_attr(not(windows), allow(dead_code))]
 const CHUNK_HEADER_LEN: usize = 8;
+#[cfg_attr(not(windows), allow(dead_code))]
 const CHUNK_DATA_LIMIT: usize = 2400; // safely below CRED_MAX_CREDENTIAL_BLOB_SIZE (2560)
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_CHUNKS: u16 = 64;
 const ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const AUTO_RESET_WINDOW_SECS: u64 = 10 * 60; // consume expiring reset credits within 10m of expiry
@@ -1469,10 +1474,465 @@ mod win32 {
     }
 }
 
+#[cfg(unix)]
+mod unix_sys {
+    use super::*;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::sync::OnceLock;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn geteuid() -> u32;
+    }
+
+    pub struct SingleInstanceGuard(#[allow(dead_code)] fs::File);
+
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        let dir = env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .unwrap_or_else(env::temp_dir);
+        let uid = unsafe { geteuid() };
+        let lock_path = dir.join(format!("codex-switch-{uid}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .ok()?;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            return None;
+        }
+        Some(SingleInstanceGuard(file))
+    }
+
+    pub struct RunningCodex {
+        pub pids: Vec<u32>,
+        pub has_desktop: bool,
+    }
+
+    pub fn detect_codex_processes() -> RunningCodex {
+        let self_pid = std::process::id();
+        let mut pids = Vec::new();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return RunningCodex {
+                pids,
+                has_desktop: false,
+            };
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            let proc_dir = entry.path();
+            let comm = fs::read_to_string(proc_dir.join("comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let is_codex = comm == "codex" || comm == "codex-code-mode";
+            if !is_codex {
+                continue;
+            }
+            // Skip our own isolated child `codex app-server` processes
+            if let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) {
+                let cmdline = String::from_utf8_lossy(&cmdline_bytes);
+                if cmdline.contains("app-server") && cmdline.contains("cli_auth_credentials_store") {
+                    continue;
+                }
+            }
+            pids.push(pid);
+        }
+        RunningCodex {
+            pids,
+            has_desktop: false,
+        }
+    }
+
+    pub fn close_codex_processes(pids: &[u32]) {
+        for &pid in pids {
+            if let Ok(p) = i32::try_from(pid) {
+                if p > 1 {
+                    unsafe {
+                        kill(p, SIGTERM);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn force_kill_codex_processes(pids: &[u32]) {
+        for &pid in pids {
+            if let Ok(p) = i32::try_from(pid) {
+                if p > 1 {
+                    unsafe {
+                        kill(p, SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn open_url(url: &str) -> Result<(), String> {
+        if !url.starts_with("https://") {
+            return Err("Refusing to open non-HTTPS URL".to_string());
+        }
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch browser via xdg-open: {e}"))
+    }
+
+    pub fn launch_app(cmd: &str) -> Result<(), String> {
+        Command::new(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch {cmd}: {e}"))
+    }
+
+    pub fn https_get_subscription(
+        access_token: &str,
+        account_id: &str,
+    ) -> Result<(u32, String), String> {
+        if !account_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || account_id.is_empty()
+        {
+            return Err("invalid account_id".to_string());
+        }
+        if access_token.is_empty()
+            || !access_token.bytes().all(|b| b.is_ascii_graphic())
+            || access_token.contains('"')
+            || access_token.contains('\\')
+        {
+            return Err("invalid access_token".to_string());
+        }
+        let mut child = Command::new("curl")
+            .args([
+                "-sS",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--max-redirs",
+                "0",
+                "--connect-timeout",
+                "8",
+                "--max-time",
+                "12",
+                "--max-filesize",
+                "524288",
+                "-w",
+                "\n%{http_code}",
+                "-K",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("curl unavailable: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let cfg = ZeroizingBuf::new(
+                format!(
+                    "url = \"https://chatgpt.com/backend-api/subscriptions?account_id={account_id}\"\n\
+                     user-agent = \"codex-switch/{APP_VERSION}\"\n\
+                     header = \"Authorization: Bearer {access_token}\"\n\
+                     header = \"Accept: application/json\"\n\
+                     header = \"ChatGPT-Account-ID: {account_id}\"\n\
+                     header = \"OpenAI-Beta: codex-1\"\n\
+                     header = \"Originator: codex-switch\"\n"
+                )
+                .into_bytes(),
+            );
+            let _ = stdin.write_all(cfg.as_slice());
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("curl failed: {e}"))?;
+        if !output.status.success() {
+            return Err("subscription request failed".to_string());
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let (body, code_str) = raw
+            .rsplit_once('\n')
+            .ok_or_else(|| "malformed curl response".to_string())?;
+        let code = code_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "invalid HTTP status".to_string())?;
+        Ok((code, body.to_string()))
+    }
+
+    pub fn show_notification(title: &str, body: &str) {
+        let _ = Command::new("notify-send")
+            .args(["--app-name=Codex Switch", title, body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    pub fn system_prefers_light_theme() -> bool {
+        if let Ok(out) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if s.contains("prefer-dark") {
+                    return false;
+                }
+                if s.contains("prefer-light") {
+                    return true;
+                }
+            }
+        }
+        if let Ok(theme) = env::var("GTK_THEME") {
+            let lower = theme.to_ascii_lowercase();
+            if lower.contains("dark") {
+                return false;
+            }
+            if lower.contains("light") {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn animations_enabled() -> bool {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            if let Ok(out) = Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if s.trim() == "false" {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+    }
+
+    fn vault_dir() -> Result<PathBuf, String> {
+        let paths = AppPaths::resolve()?;
+        Ok(paths.local_app_data.join("codex-switch").join("vault"))
+    }
+
+    fn vault_file(profile: &str) -> Result<PathBuf, String> {
+        validate_profile_name(profile).map_err(str::to_string)?;
+        Ok(vault_dir()?.join(format!("{profile}.auth")))
+    }
+
+    fn has_secret_service() -> bool {
+        env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    fn secret_tool_store(profile: &str, data: &[u8]) -> bool {
+        if !has_secret_service() {
+            return false;
+        }
+        let Ok(mut child) = Command::new("secret-tool")
+            .args([
+                "store",
+                &format!("--label=Codex Switch: {profile}"),
+                "application",
+                "codex-switch",
+                "profile",
+                profile,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(data).is_err() {
+                let _ = child.kill();
+                return false;
+            }
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+
+    fn secret_tool_lookup(profile: &str) -> Option<ZeroizingBuf> {
+        if !has_secret_service() {
+            return None;
+        }
+        let out = Command::new("secret-tool")
+            .args(["lookup", "application", "codex-switch", "profile", profile])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            Some(ZeroizingBuf::new(out.stdout))
+        } else {
+            None
+        }
+    }
+
+    fn secret_tool_clear(profile: &str) {
+        if !has_secret_service() {
+            return;
+        }
+        let _ = Command::new("secret-tool")
+            .args(["clear", "application", "codex-switch", "profile", profile])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    fn secret_tool_list() -> Vec<String> {
+        if !has_secret_service() {
+            return Vec::new();
+        }
+        let Ok(out) = Command::new("secret-tool")
+            .args(["search", "--all", "application", "codex-switch"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        // secret-tool writes search metadata to stderr (and sometimes stdout)
+        for buf in [&out.stderr, &out.stdout] {
+            let text = String::from_utf8_lossy(buf);
+            for line in text.lines() {
+                if let Some(val) = line.trim().strip_prefix("attribute.profile = ") {
+                    let name = val.trim();
+                    if validate_profile_name(name).is_ok() {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    fn secure_remove_file(path: &Path) -> Result<(), String> {
+        if !path.exists() && fs::symlink_metadata(path).is_err() {
+            return Ok(());
+        }
+        if is_symlink_or_reparse(path) {
+            return Err(format!("Refusing to delete symlink: {}", path.display()));
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            let zeros = vec![0u8; meta.len().min(64 * 1024) as usize];
+            let _ = fs::write(path, zeros);
+        }
+        fs::remove_file(path).map_err(|e| e.to_string())
+    }
+
+    pub fn cred_save_profile(profile: &str, data: &[u8]) -> Result<(), String> {
+        validate_profile_name(profile).map_err(str::to_string)?;
+        let path = vault_file(profile)?;
+        if secret_tool_store(profile, data) {
+            let _ = secure_remove_file(&path);
+            return Ok(());
+        }
+        // Fallback: mode-0700 dir + mode-0600 file (matches ~/.codex/auth.json permissions)
+        let dir = vault_dir()?;
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create vault dir: {e}"))?;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        if is_symlink_or_reparse(&path) {
+            return Err("Refusing to overwrite vault symlink".to_string());
+        }
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Failed to open vault file: {e}"))?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        f.write_all(data)
+            .map_err(|e| format!("Failed to write vault file: {e}"))
+    }
+
+    pub fn cred_load_profile(profile: &str) -> Result<Option<ZeroizingBuf>, String> {
+        validate_profile_name(profile).map_err(str::to_string)?;
+        if let Some(buf) = secret_tool_lookup(profile) {
+            return Ok(Some(buf));
+        }
+        let path = vault_file(profile)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        if is_symlink_or_reparse(&path) {
+            return Err("Refusing to read vault symlink".to_string());
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("Failed to read vault file: {e}"))?;
+        Ok(Some(ZeroizingBuf::new(bytes)))
+    }
+
+    pub fn cred_delete_profile(profile: &str) -> Result<(), String> {
+        validate_profile_name(profile).map_err(str::to_string)?;
+        secret_tool_clear(profile);
+        let path = vault_file(profile)?;
+        secure_remove_file(&path)
+    }
+
+    pub fn cred_list_profiles() -> Result<Vec<String>, String> {
+        let mut names = secret_tool_list();
+        if let Ok(dir) = vault_dir() {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if let Some(stem) = fname.strip_suffix(".auth") {
+                        if validate_profile_name(stem).is_ok() {
+                            names.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Chunked Credential Store (DPAPI via Windows Credential Manager)
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn encode_cred_chunks(data: &[u8]) -> Result<Vec<ZeroizingBuf>, String> {
     if data.is_empty() {
         let mut buf = Vec::with_capacity(CHUNK_HEADER_LEN);
@@ -1498,6 +1958,7 @@ fn encode_cred_chunks(data: &[u8]) -> Result<Vec<ZeroizingBuf>, String> {
     Ok(chunks)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_chunk_header(blob: &[u8]) -> Option<(u16, u16, &[u8])> {
     if blob.len() < CHUNK_HEADER_LEN || &blob[..4] != CHUNK_MAGIC {
         return None;
@@ -1510,6 +1971,7 @@ fn parse_chunk_header(blob: &[u8]) -> Option<(u16, u16, &[u8])> {
     Some((total, idx, &blob[CHUNK_HEADER_LEN..]))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn decode_cred_chunks(chunks: &[ZeroizingBuf]) -> Result<ZeroizingBuf, String> {
     if chunks.is_empty() {
         return Err("no credential chunks".to_string());
@@ -1535,10 +1997,12 @@ fn decode_cred_chunks(chunks: &[ZeroizingBuf]) -> Result<ZeroizingBuf, String> {
     Ok(ZeroizingBuf::new(out))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn cred_target_base(profile: &str) -> String {
     format!("{CRED_PREFIX}{profile}")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn cred_target_chunk(profile: &str, idx: u16) -> String {
     if idx == 0 {
         cred_target_base(profile)
@@ -1547,6 +2011,7 @@ fn cred_target_chunk(profile: &str, idx: u16) -> String {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_profile_from_target(target: &str) -> Option<&str> {
     let rest = target.strip_prefix(CRED_PREFIX)?;
     if rest.contains(':') {
@@ -1633,6 +2098,26 @@ fn cred_list_profiles() -> Result<Vec<String>, String> {
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+#[cfg(unix)]
+fn cred_save_profile(profile: &str, data: &[u8]) -> Result<(), String> {
+    unix_sys::cred_save_profile(profile, data)
+}
+
+#[cfg(unix)]
+fn cred_load_profile(profile: &str) -> Result<Option<ZeroizingBuf>, String> {
+    unix_sys::cred_load_profile(profile)
+}
+
+#[cfg(unix)]
+fn cred_delete_profile(profile: &str) -> Result<(), String> {
+    unix_sys::cred_delete_profile(profile)
+}
+
+#[cfg(unix)]
+fn cred_list_profiles() -> Result<Vec<String>, String> {
+    unix_sys::cred_list_profiles()
 }
 
 // ---------------------------------------------------------------------------
@@ -1781,7 +2266,11 @@ impl ThemeMode {
                 {
                     win32::system_prefers_light_theme()
                 }
-                #[cfg(not(windows))]
+                #[cfg(unix)]
+                {
+                    unix_sys::system_prefers_light_theme()
+                }
+                #[cfg(not(any(windows, unix)))]
                 {
                     false
                 }
@@ -1886,26 +2375,54 @@ struct AppPaths {
 
 impl AppPaths {
     fn resolve() -> Result<Self, String> {
-        let local_app_data = env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| "LOCALAPPDATA environment variable is missing or relative".to_string())?;
+        #[cfg(windows)]
+        let (local_app_data, home_dir) = {
+            let local_app_data = env::var("LOCALAPPDATA")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| {
+                    "LOCALAPPDATA environment variable is missing or relative".to_string()
+                })?;
 
-        let user_profile = env::var("USERPROFILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| "USERPROFILE environment variable is missing or relative".to_string())?;
+            let user_profile = env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| {
+                    "USERPROFILE environment variable is missing or relative".to_string()
+                })?;
+
+            (local_app_data, user_profile)
+        };
+
+        #[cfg(not(windows))]
+        let (local_app_data, home_dir) = {
+            let home = env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| "HOME environment variable is missing or relative".to_string())?;
+
+            let xdg_data = env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(".local").join("share"));
+
+            (xdg_data, home)
+        };
 
         let codex_home = env::var("CODEX_HOME")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| user_profile.join(".codex"));
+            .unwrap_or_else(|| home_dir.join(".codex"));
 
         Ok(Self::from_roots(local_app_data, codex_home))
     }
@@ -2429,9 +2946,9 @@ fn parse_subscription_response(body: &str) -> Option<SubscriptionInfo> {
 // Isolated `codex.exe app-server` JSON-RPC Client
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
 mod codex_rpc {
     use super::*;
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
 
     pub fn find_codex_cli(local_app_data: &Path) -> Option<PathBuf> {
@@ -2442,39 +2959,60 @@ mod codex_rpc {
                 return Some(pb);
             }
         }
-        // 2. Bundled CLI inside newest OpenAI.Codex MSIX package (matches Desktop auth & resetCredits schema)
-        if let Ok(pf) = env::var("ProgramFiles") {
-            let win_apps = PathBuf::from(pf).join("WindowsApps");
-            if let Ok(entries) = fs::read_dir(&win_apps) {
-                let mut candidates: Vec<PathBuf> = entries
-                    .flatten()
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .starts_with("OpenAI.Codex_")
-                    })
-                    .map(|e| e.path().join("app").join("resources").join("codex.exe"))
-                    .filter(|p| p.is_file())
-                    .collect();
-                candidates.sort();
-                candidates.reverse();
-                if let Some(best) = candidates.into_iter().next() {
-                    return Some(best);
+        #[cfg(windows)]
+        {
+            // 2. Bundled CLI inside newest OpenAI.Codex MSIX package (matches Desktop auth & resetCredits schema)
+            if let Ok(pf) = env::var("ProgramFiles") {
+                let win_apps = PathBuf::from(pf).join("WindowsApps");
+                if let Ok(entries) = fs::read_dir(&win_apps) {
+                    let mut candidates: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with("OpenAI.Codex_")
+                        })
+                        .map(|e| e.path().join("app").join("resources").join("codex.exe"))
+                        .filter(|p| p.is_file())
+                        .collect();
+                    candidates.sort();
+                    candidates.reverse();
+                    if let Some(best) = candidates.into_iter().next() {
+                        return Some(best);
+                    }
                 }
             }
-        }
-        // 3. LocalAppData\OpenAI\Codex\bin\*\codex.exe
-        let bin_root = local_app_data.join("OpenAI").join("Codex").join("bin");
-        if let Ok(entries) = fs::read_dir(&bin_root) {
-            for entry in entries.flatten() {
-                let c = entry.path().join("codex.exe");
-                if c.is_file() {
-                    return Some(c);
+            // 3. LocalAppData\OpenAI\Codex\bin\*\codex.exe
+            let bin_root = local_app_data.join("OpenAI").join("Codex").join("bin");
+            if let Ok(entries) = fs::read_dir(&bin_root) {
+                for entry in entries.flatten() {
+                    let c = entry.path().join("codex.exe");
+                    if c.is_file() {
+                        return Some(c);
+                    }
                 }
             }
+            // 4. Fallback to PATH
+            Some(PathBuf::from("codex.exe"))
         }
-        // 4. Fallback to PATH
-        Some(PathBuf::from("codex.exe"))
+        #[cfg(not(windows))]
+        {
+            let _ = local_app_data;
+            if let Ok(home) = env::var("HOME") {
+                let home = PathBuf::from(home);
+                for candidate in [
+                    home.join(".npm-global/bin/codex"),
+                    home.join(".local/bin/codex"),
+                    PathBuf::from("/usr/local/bin/codex"),
+                    PathBuf::from("/usr/bin/codex"),
+                ] {
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            Some(PathBuf::from("codex"))
+        }
     }
 
     struct TempCodexHome(PathBuf);
@@ -2487,8 +3025,29 @@ mod codex_rpc {
                 std::process::id()
             ));
             fs::create_dir_all(&dir).map_err(|e| format!("temp dir failed: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            }
             if let Some(bytes) = auth_bytes {
-                fs::write(dir.join("auth.json"), bytes)
+                let auth_path = dir.join("auth.json");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    let mut f = fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&auth_path)
+                        .map_err(|e| format!("temp auth write failed: {e}"))?;
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                    f.write_all(bytes)
+                        .map_err(|e| format!("temp auth write failed: {e}"))?;
+                }
+                #[cfg(not(unix))]
+                fs::write(&auth_path, bytes)
                     .map_err(|e| format!("temp auth write failed: {e}"))?;
             }
             Ok(Self(dir))
@@ -2536,8 +3095,9 @@ mod codex_rpc {
         .env_remove("CODEX_API_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(win32::CREATE_NO_WINDOW);
+        .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(win32::CREATE_NO_WINDOW);
 
         cmd.spawn()
             .map_err(|e| format!("Failed to start codex app-server: {e}"))
@@ -2698,7 +3258,10 @@ mod codex_rpc {
                 .and_then(JsonValue::as_str)
                 .filter(|u| u.starts_with("https://"))
                 .ok_or_else(|| "invalid authUrl from codex".to_string())?;
+            #[cfg(windows)]
             win32::shell_execute_open(auth_url)?;
+            #[cfg(unix)]
+            unix_sys::open_url(auth_url)?;
 
             let deadline = Instant::now() + Duration::from_secs(300);
             while Instant::now() < deadline {
@@ -2822,31 +3385,41 @@ fn load_window_icon_from_ico(ico: &[u8]) -> Option<egui::IconData> {
     })
 }
 
-#[cfg(windows)]
 fn resolve_codex_launch_target(paths: &AppPaths) -> Option<String> {
-    let packages_dir = paths.local_app_data.join("Packages");
-    if let Ok(entries) = fs::read_dir(&packages_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("OpenAI.Codex_")
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
-            {
-                return Some(format!("shell:AppsFolder\\{name}!App"));
+    #[cfg(windows)]
+    {
+        let packages_dir = paths.local_app_data.join("Packages");
+        if let Ok(entries) = fs::read_dir(&packages_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("OpenAI.Codex_")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+                {
+                    return Some(format!("shell:AppsFolder\\{name}!App"));
+                }
             }
         }
-    }
-    let bin_root = paths.local_app_data.join("OpenAI").join("Codex").join("bin");
-    if let Ok(entries) = fs::read_dir(&bin_root) {
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("codex.exe");
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().to_string());
+        let bin_root = paths.local_app_data.join("OpenAI").join("Codex").join("bin");
+        if let Ok(entries) = fs::read_dir(&bin_root) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("codex.exe");
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().to_string());
+                }
             }
         }
+        None
     }
-    None
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        env::var("CODEX_APP_CMD")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2881,16 +3454,17 @@ struct ProfileEntry {
     info: AuthInfo,
 }
 
-#[cfg(windows)]
 enum PendingAction {
     Switching {
         target: String,
         outgoing_profile: Option<String>,
         outgoing_auth: Option<ZeroizingBuf>,
+        #[cfg(windows)]
         saved_rect: Option<win32::RECT>,
         was_running: bool,
         close_sent_at: Instant,
     },
+    #[cfg(windows)]
     RestoringWindow {
         rect: win32::RECT,
         deadline: Instant,
@@ -2953,7 +3527,6 @@ struct CodexSwitchApp {
     login_cancel: Option<Arc<AtomicBool>>,
     alerted_windows: HashSet<String>,
     attempted_credits: HashSet<String>,
-    #[cfg(windows)]
     pending: Option<PendingAction>,
     #[cfg(windows)]
     tray: Option<win32::TrayController>,
@@ -3014,7 +3587,6 @@ impl CodexSwitchApp {
             login_cancel: None,
             alerted_windows: HashSet::new(),
             attempted_credits: HashSet::new(),
-            #[cfg(windows)]
             pending: None,
             #[cfg(windows)]
             tray,
@@ -3024,11 +3596,21 @@ impl CodexSwitchApp {
         app.snapshot_live_to_active();
         app.reload_profiles();
         app.poll_processes();
-        #[cfg(windows)]
         if !app.profiles.is_empty() {
             app.trigger_usage_refresh();
         }
         app
+    }
+
+    fn has_tray(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.tray.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -3066,10 +3648,7 @@ impl CodexSwitchApp {
         };
         if let Ok(Some(buf)) = self.read_live_auth() {
             if !buf.is_empty() {
-                #[cfg(windows)]
-                {
-                    let _ = cred_save_profile(&active, buf.as_slice());
-                }
+                let _ = cred_save_profile(&active, buf.as_slice());
             }
         }
     }
@@ -3082,7 +3661,6 @@ impl CodexSwitchApp {
             .map(|b| parse_auth_snapshot(b.as_slice()))
             .unwrap_or_default();
 
-        #[cfg(windows)]
         let names = match cred_list_profiles() {
             Ok(n) => n,
             Err(e) => {
@@ -3090,8 +3668,6 @@ impl CodexSwitchApp {
                 Vec::new()
             }
         };
-        #[cfg(not(windows))]
-        let names: Vec<String> = Vec::new();
 
         // Keep saved order for existing profiles, append new ones alphabetically
         self.order.retain(|n| names.contains(n));
@@ -3103,14 +3679,11 @@ impl CodexSwitchApp {
 
         let mut list = Vec::with_capacity(self.order.len());
         for name in &self.order {
-            #[cfg(windows)]
             let info = cred_load_profile(name)
                 .ok()
                 .flatten()
                 .map(|b| parse_auth_snapshot(b.as_slice()))
                 .unwrap_or_default();
-            #[cfg(not(windows))]
-            let info = AuthInfo::default();
 
             let label = self
                 .labels
@@ -3162,6 +3735,12 @@ impl CodexSwitchApp {
             self.codex_running = !running.pids.is_empty();
             self.codex_desktop_running = running.has_desktop;
         }
+        #[cfg(unix)]
+        {
+            let running = unix_sys::detect_codex_processes();
+            self.codex_running = !running.pids.is_empty();
+            self.codex_desktop_running = running.has_desktop;
+        }
         self.last_poll = Instant::now();
     }
 
@@ -3192,13 +3771,12 @@ impl CodexSwitchApp {
         tray.set_tooltip(&tip);
     }
 
-    #[cfg(windows)]
     fn trigger_usage_refresh(&mut self) {
         if self.refreshing || self.profiles.is_empty() {
             return;
         }
         let Some(cli) = codex_rpc::find_codex_cli(&self.paths.local_app_data) else {
-            self.set_status("codex.exe not found", true);
+            self.set_status("codex CLI not found", true);
             return;
         };
         self.refreshing = true;
@@ -3238,8 +3816,11 @@ impl CodexSwitchApp {
                     .and_then(|(token, acc_id)| {
                         let token = ZeroizingBuf::new(token.into_bytes());
                         let token_str = std::str::from_utf8(token.as_slice()).ok()?;
-                        win32::winhttp_get_subscription(token_str, &acc_id)
-                            .ok()
+                        #[cfg(windows)]
+                        let res = win32::winhttp_get_subscription(token_str, &acc_id);
+                        #[cfg(unix)]
+                        let res = unix_sys::https_get_subscription(token_str, &acc_id);
+                        res.ok()
                             .filter(|(code, _)| *code == 200)
                             .and_then(|(_, body)| parse_subscription_response(&body))
                     });
@@ -3259,7 +3840,6 @@ impl CodexSwitchApp {
         });
     }
 
-    #[cfg(windows)]
     fn maybe_check_low_usage_and_auto_reset(&mut self, profile: &str, usage: &UsageSnapshot) {
         // Low-usage alert for active profile
         if self.settings.low_alert_pct > 0 && self.active_profile.as_deref() == Some(profile) {
@@ -3273,17 +3853,18 @@ impl CodexSwitchApp {
                     if pct <= threshold {
                         let key = format!("{profile}:{kind}:{}", reset_opt.unwrap_or(0));
                         if self.alerted_windows.insert(key) {
+                            let label = self
+                                .labels
+                                .get(profile)
+                                .map(String::as_str)
+                                .unwrap_or(profile);
+                            let body = format!("{label} has {pct}% {kind} quota left");
+                            #[cfg(windows)]
                             if let Some(tray) = &self.tray {
-                                let label = self
-                                    .labels
-                                    .get(profile)
-                                    .map(String::as_str)
-                                    .unwrap_or(profile);
-                                tray.show_balloon(
-                                    "Low Codex quota",
-                                    &format!("{label} has {pct}% {kind} quota left"),
-                                );
+                                tray.show_balloon("Low Codex quota", &body);
                             }
+                            #[cfg(unix)]
+                            unix_sys::show_notification("Low Codex quota", &body);
                         }
                     }
                 }
@@ -3327,10 +3908,9 @@ impl CodexSwitchApp {
         }
     }
 
-    #[cfg(windows)]
     fn start_isolated_browser_login(&mut self) {
         let Some(cli) = codex_rpc::find_codex_cli(&self.paths.local_app_data) else {
-            self.set_status("codex.exe not found", true);
+            self.set_status("codex CLI not found", true);
             return;
         };
         if let Some(prev) = self.login_cancel.take() {
@@ -3346,7 +3926,6 @@ impl CodexSwitchApp {
         });
     }
 
-    #[cfg(windows)]
     fn save_auth_buf(
         &mut self,
         buf: ZeroizingBuf,
@@ -3406,7 +3985,6 @@ impl CodexSwitchApp {
         Ok(())
     }
 
-    #[cfg(windows)]
     fn save_current_login(
         &mut self,
         raw_name: &str,
@@ -3421,7 +3999,6 @@ impl CodexSwitchApp {
         self.save_auth_buf(buf, raw_name, raw_label, raw_note, true)
     }
 
-    #[cfg(windows)]
     fn begin_switch(&mut self, target: String) {
         if matches!(self.pending, Some(PendingAction::Switching { .. })) {
             return;
@@ -3441,31 +4018,46 @@ impl CodexSwitchApp {
             }
         }
 
+        #[cfg(windows)]
         let running = win32::detect_codex_processes();
+        #[cfg(unix)]
+        let running = unix_sys::detect_codex_processes();
+
         let was_running = !running.pids.is_empty();
         if was_running {
+            #[cfg(windows)]
             let saved_rect = win32::close_codex_windows(&running.pids);
+            #[cfg(unix)]
+            unix_sys::close_codex_processes(&running.pids);
+
             self.set_status("Closing Codex…", false);
             self.pending = Some(PendingAction::Switching {
                 target,
                 outgoing_profile,
                 outgoing_auth,
+                #[cfg(windows)]
                 saved_rect,
                 was_running,
                 close_sent_at: Instant::now(),
             });
         } else {
-            self.complete_switch(target, outgoing_profile, outgoing_auth, None, false);
+            self.complete_switch(
+                target,
+                outgoing_profile,
+                outgoing_auth,
+                #[cfg(windows)]
+                None,
+                false,
+            );
         }
     }
 
-    #[cfg(windows)]
     fn complete_switch(
         &mut self,
         target: String,
         outgoing_profile: Option<String>,
         outgoing_auth: Option<ZeroizingBuf>,
-        saved_rect: Option<win32::RECT>,
+        #[cfg(windows)] saved_rect: Option<win32::RECT>,
         was_running: bool,
     ) {
         let latest_outgoing = self.read_live_auth().ok().flatten().or(outgoing_auth);
@@ -3495,7 +4087,23 @@ impl CodexSwitchApp {
         if let Some(parent) = auth_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Err(e) = fs::write(&auth_path, target_auth.as_slice()) {
+        #[cfg(unix)]
+        let write_res = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&auth_path)
+                .and_then(|mut f| {
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                    f.write_all(target_auth.as_slice())
+                })
+        };
+        #[cfg(not(unix))]
+        let write_res = fs::write(&auth_path, target_auth.as_slice());
+        if let Err(e) = write_res {
             self.set_status(format!("Failed to write auth.json: {e}"), true);
             return;
         }
@@ -3503,7 +4111,12 @@ impl CodexSwitchApp {
         let launch_target = resolve_codex_launch_target(&self.paths);
         if was_running || launch_target.is_some() {
             if let Some(cmd) = launch_target {
-                if let Err(_e) = win32::shell_execute_open(&cmd) {
+                #[cfg(windows)]
+                let launch_res = win32::shell_execute_open(&cmd);
+                #[cfg(unix)]
+                let launch_res = unix_sys::launch_app(&cmd);
+
+                if launch_res.is_err() {
                     if let Some(out_buf) = &latest_outgoing {
                         let _ = fs::write(self.paths.auth_json(), out_buf.as_slice());
                     }
@@ -3513,6 +4126,7 @@ impl CodexSwitchApp {
                     });
                     return;
                 }
+                #[cfg(windows)]
                 if let Some(rect) = saved_rect {
                     self.pending = Some(PendingAction::RestoringWindow {
                         rect,
@@ -3533,7 +4147,6 @@ impl CodexSwitchApp {
         self.set_status(format!("Switched to {display}"), false);
     }
 
-    #[cfg(windows)]
     fn delete_profile(&mut self, name: &str) {
         if let Err(e) = cred_delete_profile(name) {
             self.set_status(format!("Failed to delete credential: {e}"), true);
@@ -3559,7 +4172,6 @@ impl CodexSwitchApp {
         self.set_status(format!("Deleted account '{name}'"), false);
     }
 
-    #[cfg(windows)]
     fn drain_worker_events(&mut self) {
         while let Ok(ev) = self.worker_rx.try_recv() {
             match ev {
@@ -3573,6 +4185,7 @@ impl CodexSwitchApp {
                     if let Some(sub) = subscription {
                         self.sub_map.insert(profile, sub);
                     }
+                    #[cfg(windows)]
                     self.update_tray_tooltip();
                 }
                 WorkerEvent::RefreshComplete => {
@@ -3648,7 +4261,6 @@ impl CodexSwitchApp {
         }
     }
 
-    #[cfg(windows)]
     fn tick_pending(&mut self) {
         let Some(action) = self.pending.take() else {
             return;
@@ -3658,34 +4270,45 @@ impl CodexSwitchApp {
                 target,
                 outgoing_profile,
                 outgoing_auth,
+                #[cfg(windows)]
                 saved_rect,
                 was_running,
                 close_sent_at,
             } => {
+                #[cfg(windows)]
                 let running = win32::detect_codex_processes();
+                #[cfg(unix)]
+                let running = unix_sys::detect_codex_processes();
+
                 if running.pids.is_empty() {
                     self.complete_switch(
                         target,
                         outgoing_profile,
                         outgoing_auth,
+                        #[cfg(windows)]
                         saved_rect,
                         was_running,
                     );
                 } else {
                     if close_sent_at.elapsed() >= Duration::from_secs(1) {
+                        #[cfg(windows)]
                         win32::force_kill_codex_processes(&running.pids);
+                        #[cfg(unix)]
+                        unix_sys::force_kill_codex_processes(&running.pids);
                         self.set_status("Force closing Codex…", false);
                     }
                     self.pending = Some(PendingAction::Switching {
                         target,
                         outgoing_profile,
                         outgoing_auth,
+                        #[cfg(windows)]
                         saved_rect,
                         was_running,
                         close_sent_at,
                     });
                 }
             }
+            #[cfg(windows)]
             PendingAction::RestoringWindow { rect, deadline } => {
                 if Instant::now() < deadline {
                     let running = win32::detect_codex_processes();
@@ -3820,12 +4443,43 @@ mod v2 {
 
     pub fn install_fonts(ctx: &egui::Context) {
         let mut fonts = egui::FontDefinitions::default();
-        let regular_loaded = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
-            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\SegUIVar.ttf"))
-            .ok();
-        let semibold_loaded = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
-            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf"))
-            .ok();
+        #[cfg(windows)]
+        let (regular_loaded, semibold_loaded) = (
+            std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
+                .or_else(|_| std::fs::read(r"C:\Windows\Fonts\SegUIVar.ttf"))
+                .ok(),
+            std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
+                .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf"))
+                .ok(),
+        );
+        #[cfg(not(windows))]
+        let (regular_loaded, semibold_loaded) = {
+            let read_first = |candidates: &[&str]| {
+                candidates.iter().find_map(|p| std::fs::read(p).ok())
+            };
+            (
+                read_first(&[
+                    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+                    "/usr/share/fonts/inter/Inter-Regular.ttf",
+                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                ]),
+                read_first(&[
+                    "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
+                    "/usr/share/fonts/inter/Inter-SemiBold.ttf",
+                    "/usr/share/fonts/truetype/ubuntu/Ubuntu-M.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+                    "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                ]),
+            )
+        };
 
         if let Some(bytes) = regular_loaded {
             fonts
@@ -3903,7 +4557,15 @@ mod v2 {
                 0.0
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            if super::unix_sys::animations_enabled() {
+                secs
+            } else {
+                0.0
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             secs
         }
@@ -5257,7 +5919,6 @@ impl CodexSwitchApp {
             login_cancel: None,
             alerted_windows: HashSet::new(),
             attempted_credits: HashSet::new(),
-            #[cfg(windows)]
             pending: None,
             #[cfg(windows)]
             tray: None,
@@ -5350,9 +6011,9 @@ impl eframe::App for CodexSwitchApp {
         }
 
         if !self.preview_mode {
+            self.drain_worker_events();
             #[cfg(windows)]
             {
-                self.drain_worker_events();
                 let mut tray_events = Vec::new();
                 if let Some(rx) = &self.tray_rx {
                     while let Ok(ev) = rx.try_recv() {
@@ -5376,9 +6037,10 @@ impl eframe::App for CodexSwitchApp {
                     }
                 }
             }
-            // Intercept window X button to minimize to system tray when enabled
+            // Intercept window X button to minimize to system tray when a tray icon is active
             if ctx.input(|i| i.viewport().close_requested())
                 && !self.quitting
+                && self.has_tray()
                 && self.settings.tray_enabled
                 && self.settings.close_to_tray
             {
@@ -5387,24 +6049,16 @@ impl eframe::App for CodexSwitchApp {
             }
         }
 
-        #[cfg(windows)]
         let has_pending = self.pending.is_some();
-        #[cfg(not(windows))]
-        let has_pending = false;
-
-        #[cfg(windows)]
         let switching_target: Option<String> = match &self.pending {
             Some(PendingAction::Switching { target, .. }) => Some(target.clone()),
             _ => self.preview_switching_target.clone(),
         };
-        #[cfg(not(windows))]
-        let switching_target: Option<String> = self.preview_switching_target.clone();
 
         let is_switching = switching_target.is_some();
 
         if !self.preview_mode {
             if has_pending || is_switching || self.refreshing || self.login_cancel.is_some() {
-                #[cfg(windows)]
                 self.tick_pending();
                 if v2::anim_duration(1.0) > 0.0 {
                     ctx.request_repaint(); // smooth 60fps for spinners & shimmer waves
@@ -5415,7 +6069,6 @@ impl eframe::App for CodexSwitchApp {
                 if self.last_poll.elapsed() >= Duration::from_secs(2) {
                     self.poll_processes();
                 }
-                #[cfg(windows)]
                 if self.settings.auto_poll
                     && !self.profiles.is_empty()
                     && self.last_usage_poll.elapsed() >= Duration::from_secs(5 * 60)
@@ -5998,14 +6651,10 @@ impl eframe::App for CodexSwitchApp {
 
         if clicked_refresh && !self.preview_mode {
             self.footer_banner = None;
-            #[cfg(windows)]
             self.trigger_usage_refresh();
         }
         if clicked_cancel_switch {
-            #[cfg(windows)]
-            {
-                self.pending = None;
-            }
+            self.pending = None;
             self.preview_switching_target = None;
             self.footer_banner = Some(FooterBanner::Info("Switch cancelled".to_string()));
         }
@@ -6692,7 +7341,6 @@ impl eframe::App for CodexSwitchApp {
                             });
 
                         if start_browser && !self.preview_mode {
-                            #[cfg(windows)]
                             self.start_isolated_browser_login();
                         }
                         if cancel_browser {
@@ -6702,7 +7350,6 @@ impl eframe::App for CodexSwitchApp {
                             browser_login_active = false;
                         }
                         if save_live && !self.preview_mode {
-                            #[cfg(windows)]
                             match self.save_current_login(&name_input, &label_input, &note_input) {
                                 Ok(()) => stay_in_add = false,
                                 Err(err) => {
@@ -6791,7 +7438,6 @@ impl eframe::App for CodexSwitchApp {
                                         .clicked()
                                             && !self.preview_mode
                                         {
-                                            #[cfg(windows)]
                                             if let Err(err) = self.save_current_login("", "", "") {
                                                 self.footer_banner = Some(FooterBanner::Error(err));
                                             }
@@ -6818,7 +7464,6 @@ impl eframe::App for CodexSwitchApp {
                                                 login_error: None,
                                             };
                                             if !self.preview_mode {
-                                                #[cfg(windows)]
                                                 self.start_isolated_browser_login();
                                             }
                                         }
@@ -7459,11 +8104,9 @@ impl eframe::App for CodexSwitchApp {
                 }
 
                 if !self.preview_mode {
-                    #[cfg(windows)]
                     if let Some(target) = switch_target {
                         self.begin_switch(target);
                     }
-                    #[cfg(windows)]
                     if let Some(target) = delete_target {
                         let del_idx = self.profiles.iter().position(|p| p.name == target);
                         self.delete_profile(&target);
@@ -7538,6 +8181,19 @@ fn main() -> eframe::Result<()> {
         None
     };
 
+    #[cfg(unix)]
+    let _instance_guard = if preview_screen.is_none() {
+        match unix_sys::acquire_single_instance() {
+            Some(g) => Some(g),
+            None => {
+                eprintln!("Codex Switch is already running.");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let paths = match AppPaths::resolve() {
         Ok(p) => p,
         Err(e) => {
@@ -7563,8 +8219,10 @@ fn main() -> eframe::Result<()> {
     };
 
     let initial_settings = AppSettings::load(&paths.settings_file);
-    let start_hidden =
-        preview_screen.is_none() && initial_settings.tray_enabled && initial_settings.start_minimized;
+    let start_hidden = cfg!(windows)
+        && preview_screen.is_none()
+        && initial_settings.tray_enabled
+        && initial_settings.start_minimized;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([vp_w, vp_h])
@@ -7875,7 +8533,6 @@ mod tests {
         assert!(matches!(s_cr2.footer_banner, Some(FooterBanner::Error(_))));
     }
 
-    #[cfg(windows)]
     #[test]
     fn failed_save_preserves_add_form_and_clears_waiting_state() {
         let paths = AppPaths::from_roots(
@@ -7927,6 +8584,16 @@ mod tests {
         assert!(win32::winhttp_get_subscription("tok\r\nX-Injected: 1", "acc-123").is_err());
         assert!(win32::winhttp_get_subscription("tok with space", "acc-123").is_err());
         assert!(win32::winhttp_get_subscription("valid.jwt-token_1", "../bad").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_https_rejects_invalid_token_and_account_id() {
+        assert!(unix_sys::https_get_subscription("", "acc-123").is_err());
+        assert!(unix_sys::https_get_subscription("tok\r\nX-Injected: 1", "acc-123").is_err());
+        assert!(unix_sys::https_get_subscription("tok\"quote", "acc-123").is_err());
+        assert!(unix_sys::https_get_subscription("tok with space", "acc-123").is_err());
+        assert!(unix_sys::https_get_subscription("valid.jwt-token_1", "../bad").is_err());
     }
 
     #[cfg(windows)]
