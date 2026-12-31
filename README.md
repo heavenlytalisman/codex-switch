@@ -6,16 +6,16 @@
 </h1>
 
 <p align="center">
-  Compare Codex limits and reset times, then switch accounts on Windows.
+  Compare Codex limits and reset times, then switch accounts on Windows and Linux.
 </p>
 
 <p align="center">
-  <a href="https://github.com/heavenlytalisman/codex-switch/releases/latest"><strong>Download for Windows</strong></a> ·
+  <a href="https://github.com/heavenlytalisman/codex-switch/releases/latest"><strong>Download</strong></a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#install-on-linux">Linux</a> ·
   <a href="#usage-and-alerts">Usage</a> ·
   <a href="#settings">Settings</a> ·
-  <a href="#light-and-dark-themes">Themes</a> ·
-  <a href="#build-for-windows">Build from source</a>
+  <a href="#build-from-source">Build from source</a>
 </p>
 
 <p align="center">
@@ -43,6 +43,56 @@ The [install script](install.ps1) downloads the latest executable to `%LOCALAPPD
 ```powershell
 irm https://raw.githubusercontent.com/heavenlytalisman/codex-switch/main/install.ps1 | iex
 ```
+
+</details>
+
+### Install on Linux
+
+Install the Codex CLI first (`codex` on `PATH` or via `CODEX_CLI_PATH`). Then install the prebuilt x86_64 binary to `~/.local/bin/codex-switch` with a desktop launcher:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/heavenlytalisman/codex-switch/main/install.sh | bash
+```
+
+Or download [`codex-switch-linux-x86_64`](https://github.com/heavenlytalisman/codex-switch/releases/latest/download/codex-switch-linux-x86_64) directly and run `chmod +x codex-switch-linux-x86_64 && ./codex-switch-linux-x86_64`.
+
+<details>
+<summary>Optional runtime packages by distribution (encrypted keyring &amp; desktop notifications)</summary>
+
+Codex Switch uses `libsecret` (`secret-tool`) for encrypted keyring storage when available (falling back to `0600` files in `~/.local/share/codex-switch/vault`), `notify-send` for low-quota alerts, `curl` for subscription dates, and `xdg-open` for browser sign-in.
+
+- **Debian / Ubuntu / Linux Mint / Pop!_OS / Kali**
+  ```bash
+  sudo apt update && sudo apt install -y curl libsecret-tools libnotify-bin xdg-utils
+  ```
+- **Fedora / RHEL / Rocky / AlmaLinux**
+  ```bash
+  sudo dnf install -y curl libsecret libnotify xdg-utils
+  ```
+- **Arch / Manjaro / EndeavourOS / CachyOS**
+  ```bash
+  sudo pacman -S --needed curl libsecret libnotify xdg-utils
+  ```
+- **openSUSE (Tumbleweed / Leap)**
+  ```bash
+  sudo zypper install -y curl libsecret-tools libnotify-tools xdg-utils
+  ```
+- **Alpine** *(build from source for musl)*
+  ```bash
+  sudo apk add curl libsecret libnotify xdg-utils
+  ```
+- **Void Linux**
+  ```bash
+  sudo xbps-install -Sy curl libsecret libnotify xdg-utils
+  ```
+- **Gentoo**
+  ```bash
+  sudo emerge --ask net-misc/curl app-crypt/libsecret x11-libs/libnotify x11-misc/xdg-utils
+  ```
+- **NixOS**
+  ```bash
+  nix-shell -p curl libsecret libnotify xdg-utils
+  ```
 
 </details>
 
@@ -121,28 +171,32 @@ Turn off animation effects in Windows to keep refresh and switch indicators stil
 
 ## How it works
 
-- **Saved logins.** Each saved `auth.json` snapshot lives in Windows Credential Manager under `codex-switch:<profile>`. The app splits large snapshots into chunks and zeroes the credential buffer when it drops.
-- **Local preferences.** Display names, notes, profile order, the active profile ID and settings live in text files under `%LOCALAPPDATA%\codex-switch`. Keep secrets out of profile notes.
-- **Switching.** The app snapshots the current login, asks Codex to close and can force-close remaining processes after one second. It replaces `auth.json` in `CODEX_HOME` (default `%USERPROFILE%\.codex`) and preserves the `sessions` folder. It tries to restore the Codex window and rolls back to the previous login on launch failure when available.
-- **Account data.** Browser sign-in and usage checks run through `codex.exe app-server` with an isolated temporary `CODEX_HOME`. The app queries subscription dates through WinHTTP.
+- **Saved logins.** On Windows, each saved `auth.json` snapshot lives in Windows Credential Manager under `codex-switch:<profile>` (chunked for large snapshots). On Linux, snapshots are stored in your Secret Service keyring via `secret-tool` (GNOME Keyring / KWallet) or fall back to `0600` files under `$XDG_DATA_HOME/codex-switch/vault`. Credential buffers are zeroed in memory when dropped.
+- **Local preferences.** Display names, notes, profile order, the active profile ID and settings live in text files under `%LOCALAPPDATA%\codex-switch` (Windows) or `$XDG_DATA_HOME/codex-switch` / `~/.local/share/codex-switch` (Linux). Keep secrets out of profile notes.
+- **Switching.** The app snapshots the current login, asks Codex to close and can force-close remaining processes after one second. It replaces `auth.json` in `CODEX_HOME` (default `~/.codex`) and preserves the `sessions` folder. On Windows it restores the Codex window and rolls back to the previous login on launch failure when available.
+- **Account data.** Browser sign-in and usage checks run through `codex app-server` with an isolated temporary `CODEX_HOME`. Subscription dates use WinHTTP on Windows and `curl -K -` (token passed via stdin, never in process arguments) on Linux.
 
 <details>
-<summary>Codex and Windows integration details</summary>
+<summary>Codex and OS integration details</summary>
 
-| Action | Interface |
-| --- | --- |
-| Sign in through a browser | `account/login/start` |
-| Read usage and reset times | `account/rateLimits/read` |
-| Spend an expiring reset credit | `account/rateLimitResetCredit/consume` |
-| Read subscription details | `chatgpt.com/backend-api/subscriptions` |
-| Close Codex before switching | `WM_CLOSE`, then `TerminateProcess` if needed |
-| Show the tray icon and alerts | `Shell_NotifyIconW` |
+| Action | Windows | Linux |
+| --- | --- | --- |
+| Sign in through a browser | `account/login/start` + `ShellExecuteW` | `account/login/start` + `xdg-open` |
+| Read usage and reset times | `account/rateLimits/read` | `account/rateLimits/read` |
+| Spend an expiring reset credit | `account/rateLimitResetCredit/consume` | `account/rateLimitResetCredit/consume` |
+| Read subscription details | WinHTTP (`chatgpt.com/backend-api/subscriptions`) | `curl -K -` (`chatgpt.com/backend-api/subscriptions`) |
+| Close Codex before switching | `WM_CLOSE`, then `TerminateProcess` | `SIGTERM`, then `SIGKILL` |
+| Alerts &amp; tray | `Shell_NotifyIconW` (tray + balloons) | `notify-send` (desktop notifications) |
 
 </details>
 
-## Build for Windows
+## Build from source
 
-Codex Switch uses Rust and [eframe](https://crates.io/crates/eframe). Install Rust with the `stable-x86_64-pc-windows-msvc` toolchain, the MSVC C++ build tools and the Windows SDK. The build uses `rc.exe` to embed the app icon.
+Codex Switch uses Rust and [eframe](https://crates.io/crates/eframe).
+
+### Windows
+
+Install Rust with the `stable-x86_64-pc-windows-msvc` toolchain, the MSVC C++ build tools and the Windows SDK (`rc.exe` embeds the app icon).
 
 ```powershell
 git clone https://github.com/heavenlytalisman/codex-switch.git
@@ -151,9 +205,55 @@ cargo build --release --locked
 .\target\release\codex-switch.exe
 ```
 
+### Linux (any distribution or ARM64 / musl)
+
+Install Rust (`rustup`) and the X11/Wayland development libraries for your distribution:
+
+- **Debian / Ubuntu / Linux Mint / Pop!_OS / Kali**
+  ```bash
+  sudo apt update && sudo apt install -y build-essential pkg-config libxkbcommon-dev libwayland-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+  ```
+- **Fedora / RHEL / Rocky / AlmaLinux**
+  ```bash
+  sudo dnf install -y gcc pkg-config libxkbcommon-devel wayland-devel gtk3-devel libxcb-devel
+  ```
+- **Arch / Manjaro / EndeavourOS / CachyOS**
+  ```bash
+  sudo pacman -S --needed base-devel pkgconf libxkbcommon wayland gtk3 libxcb
+  ```
+- **openSUSE (Tumbleweed / Leap)**
+  ```bash
+  sudo zypper install -y gcc pkg-config libxkbcommon-devel wayland-devel gtk3-devel libxcb-devel
+  ```
+- **Alpine**
+  ```bash
+  sudo apk add build-base pkgconf libxkbcommon-dev wayland-dev gtk+3.0-dev libxcb-dev
+  ```
+- **Void Linux**
+  ```bash
+  sudo xbps-install -Sy base-devel pkg-config libxkbcommon-devel wayland-devel gtk+3-devel libxcb-devel
+  ```
+- **Gentoo**
+  ```bash
+  sudo emerge --ask virtual/pkgconfig x11-libs/libxkbcommon dev-libs/wayland x11-libs/gtk+:3 x11-libs/libxcb
+  ```
+- **NixOS**
+  ```bash
+  nix-shell -p rustc cargo pkg-config libxkbcommon wayland gtk3 xorg.libxcb
+  ```
+
+Then build and install locally:
+
+```bash
+git clone https://github.com/heavenlytalisman/codex-switch.git
+cd codex-switch
+cargo build --release --locked
+install -Dm755 target/release/codex-switch ~/.local/bin/codex-switch
+```
+
 ### Tests
 
-```powershell
+```bash
 cargo test --locked
 ```
 
