@@ -2600,6 +2600,69 @@ mod agy {
         });
     }
 
+    pub fn apply_auto_labels(profiles: &mut [AgyProfile], custom_labels: &BTreeMap<String, String>) {
+        let mut used: HashSet<String> = HashSet::new();
+        for p in profiles.iter() {
+            if custom_labels
+                .get(&p.name)
+                .is_some_and(|l| !l.trim().is_empty())
+            {
+                used.insert(p.label.to_ascii_lowercase());
+            }
+        }
+        for p in profiles.iter_mut() {
+            if custom_labels
+                .get(&p.name)
+                .is_some_and(|l| !l.trim().is_empty())
+            {
+                continue;
+            }
+            let email = p.email_display();
+            let Some((local, domain)) = email.split_once('@') else {
+                continue;
+            };
+            let base: String = local
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                .take(28)
+                .collect();
+            if base.is_empty() {
+                continue;
+            }
+            let candidate = if !used.contains(&base.to_ascii_lowercase()) {
+                base
+            } else {
+                let dom_root: String = domain
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .take(12)
+                    .collect();
+                let with_dom = if !dom_root.is_empty() {
+                    format!("{base}-{dom_root}")
+                } else {
+                    String::new()
+                };
+                if !with_dom.is_empty() && !used.contains(&with_dom.to_ascii_lowercase()) {
+                    with_dom
+                } else {
+                    let mut n = 2u32;
+                    loop {
+                        let numbered = format!("{base}-{n}");
+                        if !used.contains(&numbered.to_ascii_lowercase()) {
+                            break numbered;
+                        }
+                        n += 1;
+                    }
+                }
+            };
+            used.insert(candidate.to_ascii_lowercase());
+            p.label = candidate;
+        }
+    }
+
     #[cfg(windows)]
     pub fn discover_profiles() -> Vec<AgyProfile> {
         let Ok(appdata) = env::var("APPDATA") else {
@@ -2650,6 +2713,7 @@ mod agy {
         }
         profiles.sort_by_key(|p| profile_order(&p.name));
         filter_phantom_default(&mut profiles, &labels);
+        apply_auto_labels(&mut profiles, &labels);
         if !order.is_empty() {
             profiles.sort_by_key(|p| {
                 order
@@ -2707,6 +2771,7 @@ mod agy {
         }
         profiles.sort_by_key(|p| profile_order(&p.name));
         filter_phantom_default(&mut profiles, &labels);
+        apply_auto_labels(&mut profiles, &labels);
         if !order.is_empty() {
             profiles.sort_by_key(|p| {
                 order
@@ -12087,6 +12152,30 @@ mod tests {
             agy::format_relative_time(now - Duration::from_secs(7200), now),
             "2h ago"
         );
+        let mk = |name: &str, email: &str| agy::AgyProfile {
+            name: name.to_string(),
+            dir: PathBuf::from(name),
+            account: email.to_string(),
+            login: Some(email.to_string()),
+            label: name.to_string(),
+            note: String::new(),
+            last_used: None,
+        };
+        let mut profs = vec![
+            mk("Antigravity2", "mira@gmail.com"),
+            mk("Antigravity3", "mira@studio.example"),
+            mk("Antigravity4", "mira@studio.example"),
+            mk("Antigravity5", "(not signed in)"),
+        ];
+        profs[3].login = None;
+        let mut custom = BTreeMap::new();
+        custom.insert("Antigravity4".to_string(), "Custom".to_string());
+        profs[2].label = "Custom".to_string();
+        agy::apply_auto_labels(&mut profs, &custom);
+        assert_eq!(profs[0].label, "mira");
+        assert_eq!(profs[1].label, "mira-studio");
+        assert_eq!(profs[2].label, "Custom");
+        assert_eq!(profs[3].label, "Antigravity5");
     }
 
     #[test]
