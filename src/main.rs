@@ -5007,6 +5007,10 @@ impl CodexSwitchApp {
             self.set_status("Invalid Antigravity profile name", true);
             return;
         }
+        if !self.agy_profiles.iter().any(|p| p.name == target) {
+            self.set_status(format!("Antigravity profile '{target}' not found"), true);
+            return;
+        }
         let outgoing_profile = self.agy_active.clone();
         #[cfg(windows)]
         let pids = win32::detect_antigravity_pids(self.settings.sync_agy_ide);
@@ -5091,6 +5095,10 @@ impl CodexSwitchApp {
                 self.set_status(msg, false);
             }
             Err(_) => {
+                if let Some(out_name) = &outgoing_profile {
+                    let _ = agy::restore_snapshot(out_name);
+                    agy::set_active(out_name);
+                }
                 self.footer_banner = Some(FooterBanner::RelaunchFailed {
                     title: "Antigravity couldn\u{2019}t reopen".to_string(),
                     detail: "Open Antigravity and check the login before retrying.".to_string(),
@@ -7714,11 +7722,25 @@ impl CodexSwitchApp {
                         } else {
                             v2::font_regular(13.0)
                         };
-                        ui.painter().text(
-                            Pos2::new(r.min.x + 28.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            font,
+                        let max_lbl_w = (row_w - 36.0).max(80.0);
+                        let full = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.ink);
+                        let galley = if full.size().x <= max_lbl_w {
+                            full
+                        } else {
+                            let mut clipped = String::new();
+                            for ch in label.chars() {
+                                clipped.push(ch);
+                                let test = format!("{clipped}\u{2026}");
+                                if ui.painter().layout_no_wrap(test, font.clone(), pal.ink).size().x > max_lbl_w {
+                                    clipped.pop();
+                                    break;
+                                }
+                            }
+                            ui.painter().layout_no_wrap(format!("{clipped}\u{2026}"), font, pal.ink)
+                        };
+                        ui.painter().galley(
+                            Pos2::new(r.min.x + 28.0, r.center().y - galley.size().y / 2.0),
+                            galley,
                             pal.ink,
                         );
                         resp.clicked()
@@ -7809,10 +7831,6 @@ impl CodexSwitchApp {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for CodexSwitchApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Sync active light/dark theme palette
         let want_light = self.settings.theme_mode.is_light();
@@ -7895,7 +7913,12 @@ impl eframe::App for CodexSwitchApp {
                 for ev in tray_events {
                     match ev {
                         win32::TrayEvent::OpenWindow => {
-                            self.tray_menu_popup = None;
+                            if self.tray_menu_popup.take().is_some() {
+                                ctx.send_viewport_cmd_to(
+                                    egui::ViewportId::from_hash_of("v2_tray_menu"),
+                                    egui::ViewportCommand::Close,
+                                );
+                            }
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -7960,7 +7983,15 @@ impl eframe::App for CodexSwitchApp {
                 {
                     self.trigger_usage_refresh();
                 }
-                ctx.request_repaint_after(Duration::from_secs(2));
+                #[cfg(windows)]
+                let tray_open = self.tray_menu_popup.is_some();
+                #[cfg(not(windows))]
+                let tray_open = false;
+                if tray_open {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs(2));
+                }
             }
         }
 
@@ -11494,6 +11525,25 @@ fn maybe_run_cli() -> Option<i32> {
                 eprintln!("error: {e}");
                 return Some(1);
             }
+            if let Some(active) = load_active_profile(&paths.active_file) {
+                if active != *target {
+                    let auth_p = paths.auth_json();
+                    if auth_p.is_file() && !is_symlink_or_reparse(&auth_p) {
+                        if let Ok(raw) = fs::read(&auth_p) {
+                            let live_buf = ZeroizingBuf::new(raw);
+                            let live_info = parse_auth_snapshot(live_buf.as_slice());
+                            let saved_info = cred_load_profile(&active)
+                                .ok()
+                                .flatten()
+                                .map(|b| parse_auth_snapshot(b.as_slice()))
+                                .unwrap_or_default();
+                            if auth_matches_profile(&saved_info, &live_info) {
+                                let _ = cred_save_profile(&active, live_buf.as_slice());
+                            }
+                        }
+                    }
+                }
+            }
             match cred_load_profile(target) {
                 Ok(Some(buf)) if !buf.is_empty() => {
                     if let Err(e) = write_auth_json_safe(&paths.auth_json(), buf.as_slice()) {
@@ -11540,6 +11590,11 @@ fn maybe_run_cli() -> Option<i32> {
                 if agy::is_running(false) {
                     eprintln!("error: close Antigravity before switching from CLI");
                     return Some(1);
+                }
+                if let Some(active) = agy::peek_active() {
+                    if active != *target {
+                        let _ = agy::snapshot_live_credential(&active);
+                    }
                 }
                 if agy::restore_snapshot(target) {
                     agy::set_active(target);
